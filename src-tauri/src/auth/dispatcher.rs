@@ -1,0 +1,623 @@
+//! Captive Portal 探测与多协议认证调度器。
+
+use super::cache::{record_result, try_cached_protocol};
+use super::generic_form::try_generic_form;
+use super::{decode_html, detect_protocol_label, host_allowed, AuthResult, ProbeResult};
+use crate::checker::{build_http_client, check_online};
+use crate::config::{self, Config, NetworkProfile};
+use crate::crypto;
+use crate::diagnostics;
+use crate::drcom;
+use crate::protocols::{self, ProtocolOutcome};
+use crate::wifi;
+use regex::Regex;
+use std::sync::Mutex;
+
+fn finish_protocol_outcome(
+    out: ProtocolOutcome,
+    protocol_label: &str,
+    portal_url: &str,
+    ssid: &str,
+) -> Result<AuthResult, ProtocolOutcome> {
+    record_result(out.ok, &out.reason, &out.strategy, protocol_label, ssid);
+    if out.ok {
+        return Ok(AuthResult {
+            ok: true,
+            status: "success".into(),
+            label: "连接成功".into(),
+            severity: "good".into(),
+            reason: out.reason,
+            advice: String::new(),
+            strategy: out.strategy,
+            protocol: protocol_label.into(),
+            portal_url: portal_url.into(),
+            bad_credentials: false,
+        });
+    }
+    if out.bad_credentials {
+        return Ok(AuthResult {
+            ok: false,
+            status: "bad-credentials".into(),
+            label: "账号或密码不正确".into(),
+            severity: "bad".into(),
+            reason: out.reason,
+            advice: "请在「设置」中核对账号与密码。".into(),
+            strategy: out.strategy,
+            protocol: protocol_label.into(),
+            portal_url: portal_url.into(),
+            bad_credentials: true,
+        });
+    }
+    Err(out)
+}
+
+async fn try_custom_login(
+    cfg: &Config,
+    active_profile: &NetworkProfile,
+    portal_url: &str,
+    password: &str,
+    ssid: &str,
+    emit: &(dyn Fn(&str, &str) + Send + Sync),
+) -> Option<AuthResult> {
+    if !active_profile.custom.enabled || active_profile.custom.url.is_empty() {
+        return None;
+    }
+    if !host_allowed(&active_profile.custom.url, portal_url, &cfg.trusted_auth_hosts) {
+        return Some(AuthResult {
+            ok: false,
+            status: "refused-target".into(),
+            label: "已拒绝提交凭据".into(),
+            severity: "bad".into(),
+            reason: "自定义认证接口域名不在受信白名单内。".into(),
+            advice: String::new(),
+            strategy: "custom".into(),
+            protocol: "自定义接口".into(),
+            portal_url: portal_url.into(),
+            bad_credentials: false,
+        });
+    }
+    emit("正在通过自定义接口提交…", "muted");
+    if let Ok(c) = build_http_client(
+        cfg,
+        cfg.request_timeout,
+        cfg.tls_insecure_for(&active_profile.custom.url),
+    ) {
+        let mut form = active_profile.custom.extra_fields.clone();
+        if !active_profile.custom.username_field.is_empty() {
+            form.insert(
+                active_profile.custom.username_field.clone(),
+                active_profile.username.clone(),
+            );
+        }
+        if !active_profile.custom.password_field.is_empty() {
+            form.insert(
+                active_profile.custom.password_field.clone(),
+                password.to_string(),
+            );
+        }
+        let req = if active_profile.custom.method.eq_ignore_ascii_case("GET") {
+            c.get(&active_profile.custom.url).query(&form)
+        } else {
+            c.post(&active_profile.custom.url).form(&form)
+        };
+        if req.send().await.is_ok() && check_online(cfg, Some(4)).await.online {
+            record_result(true, "自定义接口认证成功", "custom", "自定义接口", ssid);
+            return Some(AuthResult {
+                ok: true,
+                status: "success".into(),
+                label: "连接成功".into(),
+                severity: "good".into(),
+                reason: "自定义接口认证成功".into(),
+                advice: String::new(),
+                strategy: "custom".into(),
+                protocol: "自定义接口".into(),
+                portal_url: portal_url.into(),
+                bad_credentials: false,
+            });
+        }
+    }
+    None
+}
+
+pub async fn probe_portal(cfg: &Config) -> ProbeResult {
+    probe_portal_for_ssid(cfg, "").await
+}
+
+pub async fn probe_portal_for_ssid(cfg: &Config, ssid: &str) -> ProbeResult {
+    let check = check_online(cfg, Some(4)).await;
+    if check.online {
+        return ProbeResult {
+            ok: false,
+            state: "online".into(),
+            label: "当前已在线".into(),
+            severity: "good".into(),
+            detail: "外网连通正常，无需认证。".into(),
+            advice: String::new(),
+            url: String::new(),
+            portal_type: String::new(),
+            title: String::new(),
+        };
+    }
+
+    let profile_portal = cfg
+        .profile_for(ssid)
+        .map(|p| p.portal_url)
+        .unwrap_or_default();
+
+    let candidate = if !check.portal_url.is_empty() {
+        check.portal_url.clone()
+    } else if !profile_portal.is_empty() {
+        profile_portal
+    } else if !cfg.portal_url.is_empty() {
+        cfg.portal_url.clone()
+    } else {
+        return ProbeResult {
+            ok: false,
+            state: "unknown".into(),
+            label: "未发现认证门户".into(),
+            severity: "warn".into(),
+            detail: check.detail,
+            advice: "确认已连接 Wi-Fi 后重试，或在「设置」中填写认证地址。".into(),
+            url: String::new(),
+            portal_type: String::new(),
+            title: String::new(),
+        };
+    };
+
+    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(&candidate))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ProbeResult {
+                ok: false,
+                state: "unknown".into(),
+                label: "无法探测".into(),
+                severity: "warn".into(),
+                detail: e,
+                advice: String::new(),
+                url: String::new(),
+                portal_type: String::new(),
+                title: String::new(),
+            };
+        }
+    };
+
+    match client.get(&candidate).send().await {
+        Ok(resp) => {
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            let html = decode_html(&bytes, &ct);
+            let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title>")
+                .ok()
+                .and_then(|re| re.captures(&html))
+                .map(|c| c[1].trim().to_string())
+                .unwrap_or_default();
+            let portal_type = detect_protocol_label(&candidate, &html);
+            ProbeResult {
+                ok: true,
+                state: "portal-suspected".into(),
+                label: format!("发现 {portal_type}"),
+                severity: "good".into(),
+                detail: candidate.clone(),
+                advice: String::new(),
+                url: candidate,
+                portal_type: portal_type.into(),
+                title,
+            }
+        }
+        Err(e) => ProbeResult {
+            ok: false,
+            state: "unknown".into(),
+            label: "无法访问认证页".into(),
+            severity: "warn".into(),
+            detail: format!("{candidate}：{e}"),
+            advice: String::new(),
+            url: String::new(),
+            portal_type: String::new(),
+            title: String::new(),
+        },
+    }
+}
+
+pub async fn run_login(
+    cfg: &Config,
+    emit: &(dyn Fn(&str, &str) + Send + Sync),
+) -> AuthResult {
+    let snap = wifi::snapshot();
+    let ssid = if snap.connected && !snap.ssid.is_empty() {
+        snap.ssid
+    } else {
+        cfg.wifi_ssid.clone()
+    };
+    run_login_for_ssid(cfg, &ssid, emit).await
+}
+
+pub async fn run_login_for_ssid(
+    cfg: &Config,
+    ssid: &str,
+    emit: &(dyn Fn(&str, &str) + Send + Sync),
+) -> AuthResult {
+    let trace_steps: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let traced_emit = |msg: &str, level: &str| {
+        if let Ok(mut steps) = trace_steps.lock() {
+            steps.push(format!("[{level}] {msg}"));
+        }
+        emit(msg, level);
+    };
+
+    let result = run_login_inner(cfg, ssid, &traced_emit).await;
+
+    let steps = trace_steps
+        .into_inner()
+        .unwrap_or_default();
+    diagnostics::record_auth_trace(
+        cfg,
+        result.ok,
+        &result.status,
+        &result.protocol,
+        &result.strategy,
+        &result.portal_url,
+        &result.reason,
+        &steps,
+    );
+    result
+}
+
+async fn run_login_inner(
+    cfg: &Config,
+    ssid: &str,
+    emit: &(dyn Fn(&str, &str) + Send + Sync),
+) -> AuthResult {
+    let profile = cfg.profile_for(ssid);
+    let portal_auth_enabled = profile
+        .as_ref()
+        .map(|p| p.portal_auth_enabled)
+        .unwrap_or(cfg.portal_auth_enabled);
+
+    if !portal_auth_enabled {
+        return AuthResult {
+            ok: false,
+            status: "manual-required".into(),
+            label: "网页认证已关闭".into(),
+            severity: "warn".into(),
+            reason: "当前网络的网页认证开关已关闭。".into(),
+            advice: "请在「设置」中开启网页认证。".into(),
+            strategy: String::new(),
+            protocol: String::new(),
+            portal_url: profile.map(|p| p.portal_url).unwrap_or_default(),
+            bad_credentials: false,
+        };
+    }
+
+    emit("正在并发检测外网连通性与认证门户…", "muted");
+    let check = check_online(cfg, Some(4)).await;
+    if check.online {
+        emit(&format!("网络已经在线（延迟 {} ms）。", check.latency_ms), "good");
+        return AuthResult {
+            ok: true,
+            status: "already-online".into(),
+            label: "已在线".into(),
+            severity: "good".into(),
+            reason: format!("当前已在线（{} ms）", check.latency_ms),
+            advice: String::new(),
+            strategy: "already-online".into(),
+            protocol: String::new(),
+            portal_url: String::new(),
+            bad_credentials: false,
+        };
+    }
+
+    let profile_portal = profile
+        .as_ref()
+        .map(|p| p.portal_url.clone())
+        .unwrap_or_default();
+
+    let portal_url = if !check.portal_url.is_empty() {
+        check.portal_url.clone()
+    } else if !profile_portal.is_empty() {
+        profile_portal
+    } else {
+        return AuthResult {
+            ok: false,
+            status: "network-error".into(),
+            label: "未探测到认证门户".into(),
+            severity: "warn".into(),
+            reason: check.detail,
+            advice: "确认已连接 Wi-Fi，或在「设置」中填写认证地址。".into(),
+            strategy: String::new(),
+            protocol: String::new(),
+            portal_url: String::new(),
+            bad_credentials: false,
+        };
+    };
+
+    emit(&format!("目标认证门户：{portal_url}"), "muted");
+
+    let client =
+        match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(&portal_url)) {
+            Ok(c) => c,
+            Err(e) => {
+                return AuthResult {
+                    ok: false,
+                    status: "network-error".into(),
+                    label: "网络层错误".into(),
+                    severity: "bad".into(),
+                    reason: e,
+                    advice: String::new(),
+                    strategy: String::new(),
+                    protocol: String::new(),
+                    portal_url,
+                    bad_credentials: false,
+                };
+            }
+        };
+
+    // 协议命中缓存快路径
+    if let Some(res) = try_cached_protocol(cfg, ssid, &portal_url, profile.as_ref(), emit).await {
+        return res;
+    }
+
+    let page_html = match client.get(&portal_url).send().await {
+        Ok(resp) => {
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            decode_html(&bytes, &ct)
+        }
+        Err(e) => {
+            emit(&format!("拉取门户页面失败：{e}"), "warn");
+            String::new()
+        }
+    };
+
+    let detected = detect_protocol_label(&portal_url, &page_html);
+
+    // 路径 A：当前 SSID 未配置账号密码 → 安全尝试公共 Wi-Fi 免密一键放行（绝不泄露其它 Wi-Fi 凭据！）
+    let active_profile = match profile {
+        Some(p) if p.is_configured() => p,
+        _ => {
+            if !page_html.is_empty() {
+                if let Some(out) =
+                    protocols::clickthrough::authenticate(cfg, &portal_url, &page_html, emit).await
+                {
+                    record_result(out.ok, &out.reason, &out.strategy, &out.protocol, ssid);
+                    if out.ok {
+                        return AuthResult {
+                            ok: true,
+                            status: "success".into(),
+                            label: "已放行".into(),
+                            severity: "good".into(),
+                            reason: out.reason,
+                            advice: String::new(),
+                            strategy: out.strategy,
+                            protocol: out.protocol,
+                            portal_url,
+                            bad_credentials: false,
+                        };
+                    }
+                }
+            }
+            return AuthResult {
+                ok: false,
+                status: "need-credentials".into(),
+                label: "需要配置账号".into(),
+                severity: "warn".into(),
+                reason: if ssid.is_empty() {
+                    format!("检测到 {detected}，尚未配置账号密码")
+                } else {
+                    format!("{ssid} 需要 {detected} 认证，请在「设置」中配置账号")
+                },
+                advice: "前往「设置」填写该网络的账号与密码。".into(),
+                strategy: String::new(),
+                protocol: detected.into(),
+                portal_url,
+                bad_credentials: false,
+            };
+        }
+    };
+
+    let password = match crypto::unprotect(&active_profile.password_enc) {
+        Ok(p) => p,
+        Err(e) => {
+            return AuthResult {
+                ok: false,
+                status: "unsupported".into(),
+                label: "密码无法解密".into(),
+                severity: "bad".into(),
+                reason: e,
+                advice: "请在「设置」中重新输入密码并保存。".into(),
+                strategy: String::new(),
+                protocol: detected.into(),
+                portal_url,
+                bad_credentials: false,
+            };
+        }
+    };
+
+    // 1) 自定义接口
+    if let Some(res) =
+        try_custom_login(cfg, &active_profile, &portal_url, &password, ssid, emit).await
+    {
+        return res;
+    }
+
+    // 2) 深澜 Srun 3K/4K
+    if protocols::srun::looks_like_srun(&portal_url, &page_html) {
+        let out = protocols::srun::authenticate(
+            cfg,
+            &portal_url,
+            &page_html,
+            &active_profile.username,
+            &password,
+            emit,
+        )
+        .await;
+        match finish_protocol_outcome(out, "深澜 Srun", &portal_url, ssid) {
+            Ok(res) => return res,
+            Err(out) => emit(
+                &format!("深澜 Srun 未成功（{}），继续尝试其它适配器…", out.reason),
+                "warn",
+            ),
+        }
+    }
+
+    // 3) 锐捷 Ruijie ePortal（必须在 Dr.COM 前匹配，因为二者 URL 均含 eportal）
+    if protocols::ruijie::looks_like_ruijie(&portal_url, &page_html) {
+        let out = protocols::ruijie::authenticate(
+            cfg,
+            &portal_url,
+            &active_profile.username,
+            &password,
+            &active_profile.service_option,
+            emit,
+        )
+        .await;
+        match finish_protocol_outcome(out, "锐捷 ePortal", &portal_url, ssid) {
+            Ok(res) => return res,
+            Err(out) => emit(
+                &format!("锐捷 ePortal 未成功（{}），继续尝试其它适配器…", out.reason),
+                "warn",
+            ),
+        }
+    }
+
+    // 4) Dr.COM / 哆点
+    if cfg.drcom.enabled && drcom::looks_like_drcom(&portal_url, &page_html) {
+        let state = config::load_state();
+        let preferred = state
+            .get("last_strategy")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let out = drcom::authenticate(
+            cfg,
+            &portal_url,
+            &page_html,
+            &active_profile.username,
+            &password,
+            preferred,
+            emit,
+        )
+        .await;
+        let outcome = ProtocolOutcome {
+            ok: out.ok,
+            protocol: "Dr.COM".into(),
+            strategy: out.strategy,
+            reason: out.reason,
+            bad_credentials: out.bad_credentials,
+        };
+        match finish_protocol_outcome(outcome, "Dr.COM", &portal_url, ssid) {
+            Ok(res) => return res,
+            Err(out) => emit(
+                &format!("Dr.COM 未成功（{}），尝试其它适配器…", out.reason),
+                "warn",
+            ),
+        }
+    }
+
+    // 4.5) 华为 Agile Controller / H3C iNode / 爱快 iKuai
+    if protocols::huawei::looks_like_huawei(&portal_url, &page_html) {
+        let out = protocols::huawei::authenticate(
+            cfg,
+            &portal_url,
+            &active_profile.username,
+            &password,
+            emit,
+        )
+        .await;
+        if let Ok(res) = finish_protocol_outcome(out, "华为 Portal", &portal_url, ssid) {
+            return res;
+        }
+    }
+
+    if protocols::h3c::looks_like_h3c(&portal_url, &page_html) {
+        let out = protocols::h3c::authenticate(
+            cfg,
+            &portal_url,
+            &active_profile.username,
+            &password,
+            emit,
+        )
+        .await;
+        if let Ok(res) = finish_protocol_outcome(out, "H3C Portal", &portal_url, ssid) {
+            return res;
+        }
+    }
+
+    if protocols::ikuai::looks_like_ikuai(&portal_url, &page_html) {
+        let out = protocols::ikuai::authenticate(
+            cfg,
+            &portal_url,
+            &active_profile.username,
+            &password,
+            emit,
+        )
+        .await;
+        if let Ok(res) = finish_protocol_outcome(out, "爱快 iKuai", &portal_url, ssid) {
+            return res;
+        }
+    }
+
+    // 5) 公共 Wi-Fi 免密一键放行
+    if !page_html.is_empty() {
+        if let Some(out) =
+            protocols::clickthrough::authenticate(cfg, &portal_url, &page_html, emit).await
+        {
+            record_result(out.ok, &out.reason, &out.strategy, &out.protocol, ssid);
+            if out.ok {
+                return AuthResult {
+                    ok: true,
+                    status: "success".into(),
+                    label: "连接成功".into(),
+                    severity: "good".into(),
+                    reason: out.reason,
+                    advice: String::new(),
+                    strategy: out.strategy,
+                    protocol: out.protocol,
+                    portal_url,
+                    bad_credentials: false,
+                };
+            }
+        }
+    }
+
+    // 6) 通用 HTML 表单提交（带同主机白名单守卫）
+    if !page_html.is_empty() {
+        if let Some(res) = try_generic_form(
+            cfg,
+            &client,
+            &portal_url,
+            &page_html,
+            &active_profile.username,
+            &password,
+            emit,
+        )
+        .await
+        {
+            record_result(res.ok, &res.reason, &res.strategy, &res.protocol, ssid);
+            return res;
+        }
+    }
+
+    record_result(false, "未找到可用的自动提交策略", "none", detected, ssid);
+    AuthResult {
+        ok: false,
+        status: "unsupported".into(),
+        label: "需要手动认证".into(),
+        severity: "warn".into(),
+        reason: "当前认证页面暂未匹配自动直连策略，可一键打开认证页手动登录或导出脱敏诊断信息。".into(),
+        advice: String::new(),
+        strategy: String::new(),
+        protocol: detected.into(),
+        portal_url,
+        bad_credentials: false,
+    }
+}

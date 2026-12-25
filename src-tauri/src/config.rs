@@ -15,10 +15,12 @@ pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("CAMPUSNET_DATA_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    for env_key in ["AIRPASS_DATA_DIR", "CAMPUSNET_DATA_DIR"] {
+        if let Ok(custom) = std::env::var(env_key) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -669,7 +671,10 @@ mod tests {
     fn local_time_formatters_work_without_chrono() {
         let dt = local_datetime_string();
         let hms = local_hms_string();
+        #[cfg(windows)]
         assert_eq!(dt.len(), 19);
+        #[cfg(not(windows))]
+        assert!(dt.starts_with("unix:"));
         assert_eq!(hms.len(), 8);
     }
 }

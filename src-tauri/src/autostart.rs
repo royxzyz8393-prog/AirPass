@@ -11,6 +11,7 @@
 use crate::auth;
 use crate::checker;
 use crate::config::{self, Config};
+#[cfg(windows)]
 use crate::crypto;
 use crate::wifi;
 use serde::Serialize;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+#[cfg(windows)]
 const RUN_VALUE_NAME: &str = "CampusNetAutoLogin";
 const MAX_CONSECUTIVE_FAILS: u32 = 3;
 
@@ -39,6 +41,7 @@ pub struct DaemonHealth {
     pub pid: u64,
 }
 
+#[cfg(windows)]
 fn desired_command() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     Ok(format!("\"{}\" --daemon", exe.display()))
@@ -249,13 +252,13 @@ pub fn start_daemon() -> Result<String, String> {
     if daemon_health().running {
         return Ok("后台守护已在运行中。".into());
     }
-    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径：{e}"))?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径：{e}"))?;
         Command::new(exe)
             .arg("--daemon")
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
@@ -271,7 +274,7 @@ pub fn is_on_other_wifi(target_ssid: &str, snap: &wifi::WifiSnapshot) -> bool {
     !target.is_empty() && snap.connected && !snap.ssid.is_empty() && snap.ssid != target
 }
 
-/// 极速轻量原生后台守护循环（`CampusNet.exe --daemon`）
+/// 极速轻量原生后台守护循环（`AirPass.exe --daemon`）
 ///
 /// 采用 1.5 秒本地 WlanAPI 心跳监听（纯内存 RPC，<0.3ms、0 网络流量）：
 /// - 切到其它 Wi-Fi 时：立刻进入 `standby`，不发任何网络探测、不抢连、不重试；
