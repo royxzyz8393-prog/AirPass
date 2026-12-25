@@ -1,0 +1,63 @@
+name: CI & Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test -- --nocapture
+
+      - name: Build release binary
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Package portable AirPass zip
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
+          $ver = $tag.TrimStart("v")
+          $outDir = "dist\AirPass"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item "src-tauri\target\release\campusnet.exe" "$outDir\AirPass.exe" -Force
+          $loader = Get-ChildItem "src-tauri\target\release\build" -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if ($loader) { Copy-Item $loader.FullName "$outDir\WebView2Loader.dll" -Force }
+          if (Test-Path "scripts\创建桌面快捷方式.bat") {
+            Copy-Item "scripts\创建桌面快捷方式.bat" "$outDir\创建桌面快捷方式.bat" -Force
+          }
+          $zipPath = "dist\AirPass-$ver-win64.zip"
+          Compress-Archive -Path "$outDir\*" -DestinationPath $zipPath -Force
+          $sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$sha  AirPass-$ver-win64.zip" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          Write-Output "Built $zipPath ($sha)"
+
+      - name: Upload Release assets on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/AirPass-*-win64.zip
+            dist/SHA256SUMS.txt

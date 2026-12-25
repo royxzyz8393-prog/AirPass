@@ -388,12 +388,25 @@
     font-weight: 700;
     letter-spacing: -0.02em;
   }
+  .hero-info {
+    cursor: pointer;
+    min-width: 0;
+  }
   .hero-meta {
     font-size: 12px;
     color: var(--text-tertiary);
     margin-top: 2px;
     font-variant-numeric: tabular-nums;
   }
+  .hero-net-detail {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    opacity: 0.88;
+  }
+  .hero-net-detail[hidden] { display: none; }
 
   /* ---------- Cards & Lists ---------- */
   .group-card {
@@ -445,6 +458,7 @@
   }
   .row-ghost-btn:hover { background: var(--bg-well); color: var(--text-primary); }
   .row-ghost-btn.danger:hover { background: var(--bad-soft); color: var(--bad); }
+  .row-ghost-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .row-ghost-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
   .wifi-list {

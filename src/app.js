@@ -28,6 +28,7 @@
     settingsInitialized: false,
     joinContext: null,
     joinBusy: false,
+    showNetDetail: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -328,6 +329,15 @@
     if (last_protocol) metaParts.push(last_protocol);
     $("ov-meta").textContent = metaParts.join(" · ");
 
+    const detailEl = $("ov-net-detail");
+    if (detailEl) {
+      const detailParts = [];
+      if (wifi.ip_address) detailParts.push(`IP ${wifi.ip_address}`);
+      if (wifi.gateway) detailParts.push(`网关 ${wifi.gateway}`);
+      detailEl.textContent = detailParts.join(" · ");
+      detailEl.hidden = !state.showNetDetail || !detailParts.length;
+    }
+
     const heroBtn = $("btn-connect-now");
     if (!state.busy) {
       if (check.online) {
@@ -424,6 +434,17 @@
       right.appendChild(pct);
 
       if (net.connected) {
+        if (net.has_profile) {
+          const autoBtn = document.createElement("button");
+          autoBtn.className = `row-ghost-btn${net.auto_connect ? " active" : ""}`;
+          autoBtn.type = "button";
+          autoBtn.title = net.auto_connect ? "已开启自动连接（点击关闭）" : "点击开启自动连接";
+          autoBtn.textContent = "自动";
+          autoBtn.disabled = Boolean(state.connectingSsid);
+          autoBtn.addEventListener("click", () => doToggleAutoConnect(net));
+          right.appendChild(autoBtn);
+        }
+
         const disc = document.createElement("button");
         disc.className = "row-ghost-btn";
         disc.type = "button";
@@ -438,6 +459,15 @@
         right.appendChild(b);
       } else {
         if (net.has_profile) {
+          const autoBtn = document.createElement("button");
+          autoBtn.className = `row-ghost-btn${net.auto_connect ? " active" : ""}`;
+          autoBtn.type = "button";
+          autoBtn.title = net.auto_connect ? "已开启自动连接（点击关闭）" : "点击开启自动连接";
+          autoBtn.textContent = "自动";
+          autoBtn.disabled = Boolean(state.connectingSsid);
+          autoBtn.addEventListener("click", () => doToggleAutoConnect(net));
+          right.appendChild(autoBtn);
+
           const fgt = document.createElement("button");
           fgt.className = "row-ghost-btn danger";
           fgt.type = "button";
@@ -559,6 +589,22 @@
       const msg = await invoke("forget_wifi", {
         ssid: net.ssid,
         profileName: net.profile_name || null,
+      });
+      showToast(msg, "muted");
+      await rescanWifi(false);
+    } catch (e) {
+      showToast(String(e), "bad");
+    }
+  }
+
+  async function doToggleAutoConnect(net) {
+    if (!invoke) return;
+    const next = !net.auto_connect;
+    try {
+      const msg = await invoke("set_wifi_auto_connect", {
+        ssid: net.ssid,
+        profileName: net.profile_name || null,
+        enabled: next,
       });
       showToast(msg, "muted");
       await rescanWifi(false);
@@ -701,15 +747,40 @@
   $("btn-open-datadir").addEventListener("click", () => invoke?.("open_external", { target: "data-dir" }));
   $("btn-open-wifi").addEventListener("click", () => invoke?.("open_external", { target: "wifi-settings" }));
 
+  $("hero-info")?.addEventListener("click", (e) => {
+    const ip = state.dashboard?.wifi?.ip_address;
+    if (!ip) return;
+    if (e.target === $("ov-net-detail") && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(ip).then(() => showToast(`已复制 ${ip}`, "good")).catch(() => {});
+      return;
+    }
+    state.showNetDetail = !state.showNetDetail;
+    const el = $("ov-net-detail");
+    if (el) el.hidden = !state.showNetDetail || !el.textContent;
+  });
+
   // ---------- Startup ----------
   if (invoke) {
     refreshDashboard();
     rescanWifi(true);
+
+    // 原生 WlanRegisterNotification 事件实时推送（防抖 250ms，0 轮询延迟）
+    let eventTimer = null;
+    tauri?.event?.listen?.("wifi-changed", () => {
+      if (joinDialog?.open) return;
+      clearTimeout(eventTimer);
+      eventTimer = setTimeout(() => {
+        refreshDashboard();
+        rescanWifi(false);
+      }, 250);
+    });
+
+    // 低频兜底刷新（60s），平时完全由系统事件驱动
     setInterval(() => {
       if (!document.hidden && !joinDialog?.open) refreshDashboard();
-    }, 15000);
+    }, 60000);
     setInterval(() => {
       if (!document.hidden && !joinDialog?.open && state.currentPage === "overview") rescanWifi(true);
-    }, 25000);
+    }, 30000);
   }
 })();

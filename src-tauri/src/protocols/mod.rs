@@ -1,6 +1,9 @@
 //! 多协议 Captive Portal 认证引擎（纯 Rust 零额外依赖：MD5 / HMAC-MD5 / SHA-1 / RSA 模幂 / Srun xencode）。
 
 pub mod clickthrough;
+pub mod h3c;
+pub mod huawei;
+pub mod ikuai;
 pub mod ruijie;
 pub mod srun;
 

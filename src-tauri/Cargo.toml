@@ -1,6 +1,6 @@
 [package]
 name = "campusnet"
-version = "4.0.0"
+version = "4.1.0"
 description = "AirPass — Fast Apple-style multi-protocol Wi-Fi & captive-portal assistant (Rust + Tauri v2)"
 authors = ["AirPass Contributors"]
 edition = "2021"
@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-ico"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process"] }
@@ -36,6 +36,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_IpHelper",
 ] }
 
 [profile.release]

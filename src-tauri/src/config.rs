@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.0.0";
+pub const APP_VERSION: &str = "4.1.0";
 pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 pub const DEFAULT_USER_AGENT: &str =
@@ -479,6 +479,31 @@ impl Config {
         }
         list.sort();
         list
+    }
+
+    pub fn cached_protocol_for(&self, ssid: &str) -> String {
+        let key = ssid.trim();
+        if !key.is_empty() {
+            if let Some(p) = self.profiles.get(key) {
+                if !p.detected_protocol.is_empty() {
+                    return p.detected_protocol.clone();
+                }
+            }
+        }
+        String::new()
+    }
+
+    pub fn save_detected_protocol(&mut self, ssid: &str, protocol: &str) {
+        let key = ssid.trim();
+        if key.is_empty() || protocol.is_empty() {
+            return;
+        }
+        if let Some(p) = self.profiles.get_mut(key) {
+            if p.detected_protocol != protocol {
+                p.detected_protocol = protocol.to_string();
+                let _ = self.save();
+            }
+        }
     }
 
     /// 仅对显式列入 `tls_insecure_hosts` 的特定门户主机放宽证书校验，绝不提供全局关闭开关。

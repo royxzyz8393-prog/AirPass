@@ -14,7 +14,9 @@ use crate::config::{self, Config};
 use crate::crypto;
 use crate::wifi;
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 const RUN_VALUE_NAME: &str = "CampusNetAutoLogin";
 const MAX_CONSECUTIVE_FAILS: u32 = 3;
@@ -282,8 +284,27 @@ pub async fn run_daemon_loop() -> i32 {
         None => return 0,
     };
 
-    config::append_log("INFO", "CampusNet V4 原生后台守护已启动（静默无弹窗模式）");
+    config::append_log("INFO", "AirPass 原生后台守护已启动（事件驱动 · 静默无弹窗模式）");
     config::save_heartbeat("starting", "正在初始化");
+
+    // 绑定 Win32 WlanRegisterNotification，Wi-Fi 切换时 0ms 唤醒，待机零轮询 CPU
+    let wlan_notify = Arc::new(Notify::new());
+    let watcher_notify = Arc::clone(&wlan_notify);
+    wifi::spawn_wlan_watcher(move |kind| {
+        if kind == "connected" || kind == "disconnected" || kind == "profile" {
+            watcher_notify.notify_one();
+        }
+    });
+
+    let wait_or_event = |dur: Duration| {
+        let n = Arc::clone(&wlan_notify);
+        async move {
+            tokio::select! {
+                _ = n.notified() => {}
+                _ = tokio::time::sleep(dur) => {}
+            }
+        }
+    };
 
     let mut last_ssid = String::new();
     let mut consecutive_fails: u32 = 0;
@@ -339,14 +360,14 @@ pub async fn run_daemon_loop() -> i32 {
                 );
                 last_heartbeat_at = Instant::now();
             }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            wait_or_event(Duration::from_secs(30)).await;
             continue;
         }
 
-        // 规则 2：未连接 Wi-Fi 且设置了目标校园网 → 仅当目标校园网真的在附近时才尝试连接
+        // 规则 2：未连接 Wi-Fi 且设置了目标网络 → 仅当目标网络在附近时才尝试连接
         if !cfg.wifi_ssid.is_empty() && !snap.connected {
             if Instant::now() < next_probe_at {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                wait_or_event(next_probe_at.saturating_duration_since(Instant::now()).min(Duration::from_secs(20))).await;
                 continue;
             }
             let scan = wifi::scan_networks();
@@ -358,17 +379,17 @@ pub async fn run_daemon_loop() -> i32 {
                 );
                 last_heartbeat_at = Instant::now();
                 next_probe_at = Instant::now() + Duration::from_secs(20);
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                wait_or_event(Duration::from_secs(20)).await;
                 continue;
             }
             if consecutive_fails < MAX_CONSECUTIVE_FAILS {
                 config::save_heartbeat("wifi", &format!("发现 {}，正在静默连接", cfg.wifi_ssid));
                 let _ = wifi::connect_wifi(&cfg.wifi_ssid, &cfg.wifi_connect_mode);
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                wait_or_event(Duration::from_millis(2000)).await;
             } else {
                 config::save_heartbeat("paused", "多次连接未成功，已暂停重试（切换网络后自动恢复）");
                 next_probe_at = Instant::now() + Duration::from_secs(cfg.interval_max);
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                wait_or_event(Duration::from_secs(30)).await;
                 continue;
             }
         }
@@ -379,16 +400,16 @@ pub async fn run_daemon_loop() -> i32 {
                 config::save_heartbeat("paused", "当前网络连续认证未通过，已停止重试");
                 last_heartbeat_at = Instant::now();
             }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            wait_or_event(Duration::from_secs(30)).await;
             continue;
         }
 
-        // 未到下次巡检时间时，继续每 1.5s 轻量监听本地 Wi-Fi 切换
+        // 未到下次巡检时间时，零轮询休眠直到到期或系统推送 Wi-Fi 事件
         if Instant::now() < next_probe_at {
-            if last_heartbeat_at.elapsed() >= Duration::from_secs(45) {
-                last_heartbeat_at = Instant::now();
-            }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let sleep_for = next_probe_at
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(45));
+            wait_or_event(sleep_for).await;
             continue;
         }
 
@@ -457,6 +478,8 @@ mod tests {
             ssid: "iPhone".into(),
             signal: 95,
             interface_name: "Wi-Fi".into(),
+            ip_address: String::new(),
+            gateway: String::new(),
             reason: String::new(),
         };
         assert!(is_on_other_wifi("Campus-5G", &snap));

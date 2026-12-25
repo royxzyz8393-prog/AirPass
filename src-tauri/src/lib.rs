@@ -13,7 +13,9 @@ pub mod wifi;
 use config::{Config, NetworkProfile};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiConfig {
@@ -158,7 +160,7 @@ fn emit_log(app: &AppHandle, text: &str, level: &str) {
 }
 
 #[tauri::command]
-async fn get_dashboard() -> Result<DashboardSnapshot, String> {
+async fn get_dashboard(app: AppHandle) -> Result<DashboardSnapshot, String> {
     let cfg = Config::load().unwrap_or_default();
     let cfg_for_check = cfg.clone();
     let (wifi_res, check_res, daemon_res, auto_res) = tokio::join!(
@@ -168,6 +170,14 @@ async fn get_dashboard() -> Result<DashboardSnapshot, String> {
         tokio::task::spawn_blocking(autostart::status),
     );
     let wifi_snap = wifi_res.map_err(|e| e.to_string())?;
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let tip = if wifi_snap.connected && !wifi_snap.ssid.is_empty() {
+            format!("AirPass · {}", wifi_snap.ssid)
+        } else {
+            "AirPass · 未连接".to_string()
+        };
+        let _ = tray.set_tooltip(Some(&tip));
+    }
     let state = config::load_state();
     let last_summary = state
         .get("last_result_summary")
@@ -501,6 +511,19 @@ async fn forget_wifi(ssid: String, profile_name: Option<String>) -> Result<Strin
 }
 
 #[tauri::command]
+async fn set_wifi_auto_connect(
+    ssid: String,
+    profile_name: Option<String>,
+    enabled: bool,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        wifi::set_profile_auto_connect(&ssid, profile_name.as_deref(), enabled)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn connect_and_login(app: AppHandle) -> Result<auth::AuthResult, String> {
     let cfg = Config::load()?;
     let snap = tokio::task::spawn_blocking(wifi::snapshot)
@@ -716,6 +739,80 @@ fn window_action(app: AppHandle, window: tauri::WebviewWindow, action: String) -
 
 pub fn run_gui() {
     tauri::Builder::default()
+        .setup(|app| {
+            let show_i = MenuItem::with_id(app, "show", "显示 AirPass", true, None::<&str>)?;
+            let disc_i = MenuItem::with_id(app, "disconnect", "断开 Wi-Fi", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出 AirPass", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &disc_i, &quit_i])?;
+
+            let mut builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .tooltip("AirPass")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "disconnect" => {
+                        let app_clone = app.clone();
+                        std::thread::spawn(move || {
+                            let _ = wifi::disconnect_wifi();
+                            let _ = app_clone.emit("wifi-changed", "disconnected");
+                        });
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            let visible = win.is_visible().unwrap_or(false);
+                            let minimized = win.is_minimized().unwrap_or(false);
+                            if visible && !minimized {
+                                let _ = win.hide();
+                            } else {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                builder = builder.icon(icon.clone());
+            }
+            let _tray = builder.build(app)?;
+
+            // 原生 WlanRegisterNotification：Wi-Fi 切换 0ms 推送到前端并同步托盘提示
+            let app_handle = app.handle().clone();
+            wifi::spawn_wlan_watcher(move |kind| {
+                let _ = app_handle.emit("wifi-changed", kind);
+                if let Some(tray) = app_handle.tray_by_id("main-tray") {
+                    let snap = wifi::snapshot();
+                    let tip = if snap.connected && !snap.ssid.is_empty() {
+                        format!("AirPass · {}", snap.ssid)
+                    } else {
+                        "AirPass · 未连接".to_string()
+                    };
+                    let _ = tray.set_tooltip(Some(&tip));
+                }
+            });
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             window_action,
             get_dashboard,
@@ -726,6 +823,7 @@ pub fn run_gui() {
             connect_wifi_network,
             disconnect_wifi,
             forget_wifi,
+            set_wifi_auto_connect,
             connect_and_login,
             set_target_ssid,
             toggle_auto_connect,

@@ -64,6 +64,12 @@ pub fn detect_protocol_label(portal_url: &str, html: &str) -> &'static str {
         "锐捷 ePortal"
     } else if drcom::looks_like_drcom(portal_url, html) {
         "Dr.COM"
+    } else if protocols::huawei::looks_like_huawei(portal_url, html) {
+        "华为 Portal"
+    } else if protocols::h3c::looks_like_h3c(portal_url, html) {
+        "H3C Portal"
+    } else if protocols::ikuai::looks_like_ikuai(portal_url, html) {
+        "爱快 iKuai"
     } else if protocols::clickthrough::looks_like_clickthrough(html) {
         "公共 Wi-Fi"
     } else if html.to_lowercase().contains("<form") {
@@ -302,6 +308,65 @@ pub async fn run_login_for_ssid(
             };
         }
     };
+
+    // 协议命中缓存快路径：若该 SSID 已保存凭据且上次命中的是直连 API 协议，直接发起认证，省去一次拉页面 RTT
+    let cached_proto = cfg.cached_protocol_for(ssid);
+    if let Some(ref p) = profile {
+        if p.is_configured() && !cached_proto.is_empty() {
+            if let Ok(pw) = crypto::unprotect(&p.password_enc) {
+                let fast_out = match cached_proto.as_str() {
+                    "深澜 Srun" => Some(
+                        protocols::srun::authenticate(cfg, &portal_url, "", &p.username, &pw, emit).await,
+                    ),
+                    "锐捷 ePortal" => Some(
+                        protocols::ruijie::authenticate(cfg, &portal_url, &p.username, &pw, &p.service_option, emit).await,
+                    ),
+                    "华为 Portal" => Some(
+                        protocols::huawei::authenticate(cfg, &portal_url, &p.username, &pw, emit).await,
+                    ),
+                    "H3C Portal" => Some(
+                        protocols::h3c::authenticate(cfg, &portal_url, &p.username, &pw, emit).await,
+                    ),
+                    "爱快 iKuai" => Some(
+                        protocols::ikuai::authenticate(cfg, &portal_url, &p.username, &pw, emit).await,
+                    ),
+                    _ => None,
+                };
+                if let Some(out) = fast_out {
+                    if out.ok {
+                        record_result(true, &out.reason, &out.strategy, &out.protocol, ssid);
+                        return AuthResult {
+                            ok: true,
+                            status: "success".into(),
+                            label: "连接成功".into(),
+                            severity: "good".into(),
+                            reason: out.reason,
+                            advice: String::new(),
+                            strategy: out.strategy,
+                            protocol: out.protocol,
+                            portal_url,
+                            bad_credentials: false,
+                        };
+                    }
+                    if out.bad_credentials {
+                        record_result(false, &out.reason, &out.strategy, &out.protocol, ssid);
+                        return AuthResult {
+                            ok: false,
+                            status: "bad-credentials".into(),
+                            label: "账号或密码不正确".into(),
+                            severity: "bad".into(),
+                            reason: out.reason,
+                            advice: "请在「设置」中核对账号与密码。".into(),
+                            strategy: out.strategy,
+                            protocol: out.protocol,
+                            portal_url,
+                            bad_credentials: true,
+                        };
+                    }
+                }
+            }
+        }
+    }
 
     let page_html = match client.get(&portal_url).send().await {
         Ok(resp) => {
@@ -571,7 +636,107 @@ pub async fn run_login_for_ssid(
                 bad_credentials: true,
             };
         }
-        emit(&format!("Dr.COM 未成功（{}），尝试通用 HTML 表单…", out.reason), "warn");
+        emit(&format!("Dr.COM 未成功（{}），尝试其它适配器…", out.reason), "warn");
+    }
+
+    // 4.5) 华为 Agile Controller / H3C iNode / 爱快 iKuai
+    if protocols::huawei::looks_like_huawei(&portal_url, &page_html) {
+        let out = protocols::huawei::authenticate(cfg, &portal_url, &active_profile.username, &password, emit).await;
+        record_result(out.ok, &out.reason, &out.strategy, "华为 Portal", ssid);
+        if out.ok {
+            return AuthResult {
+                ok: true,
+                status: "success".into(),
+                label: "连接成功".into(),
+                severity: "good".into(),
+                reason: out.reason,
+                advice: String::new(),
+                strategy: out.strategy,
+                protocol: "华为 Portal".into(),
+                portal_url,
+                bad_credentials: false,
+            };
+        }
+        if out.bad_credentials {
+            return AuthResult {
+                ok: false,
+                status: "bad-credentials".into(),
+                label: "账号或密码不正确".into(),
+                severity: "bad".into(),
+                reason: out.reason,
+                advice: "请在「设置」中核对账号与密码。".into(),
+                strategy: out.strategy,
+                protocol: "华为 Portal".into(),
+                portal_url,
+                bad_credentials: true,
+            };
+        }
+    }
+
+    if protocols::h3c::looks_like_h3c(&portal_url, &page_html) {
+        let out = protocols::h3c::authenticate(cfg, &portal_url, &active_profile.username, &password, emit).await;
+        record_result(out.ok, &out.reason, &out.strategy, "H3C Portal", ssid);
+        if out.ok {
+            return AuthResult {
+                ok: true,
+                status: "success".into(),
+                label: "连接成功".into(),
+                severity: "good".into(),
+                reason: out.reason,
+                advice: String::new(),
+                strategy: out.strategy,
+                protocol: "H3C Portal".into(),
+                portal_url,
+                bad_credentials: false,
+            };
+        }
+        if out.bad_credentials {
+            return AuthResult {
+                ok: false,
+                status: "bad-credentials".into(),
+                label: "账号或密码不正确".into(),
+                severity: "bad".into(),
+                reason: out.reason,
+                advice: "请在「设置」中核对账号与密码。".into(),
+                strategy: out.strategy,
+                protocol: "H3C Portal".into(),
+                portal_url,
+                bad_credentials: true,
+            };
+        }
+    }
+
+    if protocols::ikuai::looks_like_ikuai(&portal_url, &page_html) {
+        let out = protocols::ikuai::authenticate(cfg, &portal_url, &active_profile.username, &password, emit).await;
+        record_result(out.ok, &out.reason, &out.strategy, "爱快 iKuai", ssid);
+        if out.ok {
+            return AuthResult {
+                ok: true,
+                status: "success".into(),
+                label: "连接成功".into(),
+                severity: "good".into(),
+                reason: out.reason,
+                advice: String::new(),
+                strategy: out.strategy,
+                protocol: "爱快 iKuai".into(),
+                portal_url,
+                bad_credentials: false,
+            };
+        }
+        if out.bad_credentials {
+            return AuthResult {
+                ok: false,
+                status: "bad-credentials".into(),
+                label: "账号或密码不正确".into(),
+                severity: "bad".into(),
+                reason: out.reason,
+                advice: "请在「设置」中核对账号与密码。".into(),
+                strategy: out.strategy,
+                protocol: "爱快 iKuai".into(),
+                portal_url,
+                bad_credentials: true,
+            };
+        }
     }
 
     // 5) 公共 Wi-Fi 免密一键放行
@@ -846,6 +1011,11 @@ pub fn record_result(ok: bool, summary: &str, strategy: &str, protocol: &str, ss
         }
     }
     config::save_state(&state);
+    if ok && !ssid.is_empty() && !protocol.is_empty() {
+        if let Ok(mut cfg) = Config::load() {
+            cfg.save_detected_protocol(ssid, protocol);
+        }
+    }
     config::append_log(
         if ok { "INFO" } else { "WARN" },
         &format!("[{protocol}] {summary}"),
@@ -883,6 +1053,27 @@ mod tests {
                 "<form action='/agree' method='post'><button>免费上网</button></form>"
             ),
             "公共 Wi-Fi"
+        );
+        assert_eq!(
+            detect_protocol_label(
+                "http://10.1.1.1/portal/login.jsp?wlanuserip=10.1.1.9",
+                "<html><title>Huawei Agile Controller</title></html>"
+            ),
+            "华为 Portal"
+        );
+        assert_eq!(
+            detect_protocol_label(
+                "http://10.1.1.1/portal/logon.cgi",
+                "<html><input name='PtUser'></html>"
+            ),
+            "H3C Portal"
+        );
+        assert_eq!(
+            detect_protocol_label(
+                "http://10.1.1.1/Action/webauth-up",
+                "<html><title>爱快认证</title></html>"
+            ),
+            "爱快 iKuai"
         );
     }
 
