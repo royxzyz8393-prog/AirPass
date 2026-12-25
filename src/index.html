@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <script src="theme-init.js"></script>
+  <title>AirPass</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ========== 极简侧边栏 ========== -->
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="traffic-lights" aria-label="窗口控制">
+          <button class="tl tl-close" id="win-close" type="button" title="退出 AirPass" aria-label="退出">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 3.2l5.6 5.6M8.8 3.2L3.2 8.8"/></svg>
+          </button>
+          <button class="tl tl-min" id="win-min" type="button" title="最小化" aria-label="最小化">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6h7"/></svg>
+          </button>
+          <button class="tl tl-max" id="win-max" type="button" title="最大化" aria-label="最大化">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 6h5.6M6 3.2v5.6"/></svg>
+          </button>
+        </div>
+        <div class="drag-spacer" data-tauri-drag-region></div>
+      </div>
+
+      <div class="brand-card" data-tauri-drag-region>
+        <div class="app-icon" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <path d="M7.5 16.5C13.3 11.2 22.7 11.2 28.5 16.5" stroke="white" stroke-width="2.6" stroke-linecap="round"/>
+            <path d="M11.6 21.1C15.1 17.9 20.9 17.9 24.4 21.1" stroke="white" stroke-width="2.6" stroke-linecap="round"/>
+            <circle cx="18" cy="25.6" r="2.3" fill="white"/>
+          </svg>
+        </div>
+        <span class="brand-name">AirPass</span>
+      </div>
+
+      <nav class="nav-list" aria-label="主导航">
+        <button class="nav-item active" data-page="overview" type="button">
+          <span class="nav-badge badge-blue" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M3.5 8.5C7.1 5.2 12.9 5.2 16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <path d="M6.3 11.6C8.4 9.7 11.6 9.7 13.7 11.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <circle cx="10" cy="14.7" r="1.4" fill="currentColor"/>
+            </svg>
+          </span>
+          <span>网络</span>
+        </button>
+
+        <button class="nav-item" data-page="settings" type="button">
+          <span class="nav-badge badge-gray" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M4 6.5h12M4 13.5h12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              <circle cx="7.5" cy="6.5" r="2" fill="currentColor"/>
+              <circle cx="12.5" cy="13.5" r="2" fill="currentColor"/>
+            </svg>
+          </span>
+          <span>设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="theme-mini" role="radiogroup" aria-label="外观">
+          <label class="tm-opt" title="跟随系统">
+            <input type="radio" name="theme_mode" value="system" checked />
+            <span>自动</span>
+          </label>
+          <label class="tm-opt" title="浅色">
+            <input type="radio" name="theme_mode" value="light" />
+            <span>浅色</span>
+          </label>
+          <label class="tm-opt" title="深色">
+            <input type="radio" name="theme_mode" value="dark" />
+            <span>深色</span>
+          </label>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ========== 主视区 ========== -->
+    <div class="main-pane">
+      <header class="pane-header" data-tauri-drag-region>
+        <h1 class="pane-title" id="page-title" data-tauri-drag-region>网络</h1>
+        <button class="icon-btn" id="btn-header-refresh" title="刷新" aria-label="刷新" type="button">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15.8 9.6A5.8 5.8 0 1 1 14 5.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            <path d="M14.5 2.8v3.3h-3.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </header>
+
+      <div class="toast-host" aria-live="polite">
+        <div class="toast" id="toast" hidden>
+          <span class="toast-dot" id="toast-dot"></span>
+          <span id="toast-msg"></span>
+        </div>
+      </div>
+
+      <main class="pane-content">
+        <!-- ========== PAGE 1: 网络 ========== -->
+        <section class="page active" id="page-overview">
+          <div class="hero-card" id="hero-card" data-state="checking">
+            <div class="hero-left">
+              <div class="hero-emblem" aria-hidden="true">
+                <svg viewBox="0 0 28 28" fill="none">
+                  <path d="M5 12.2C10 7.7 18 7.7 23 12.2" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+                  <path d="M8.5 16.1C11.5 13.4 16.5 13.4 19.5 16.1" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+                  <circle cx="14" cy="20" r="2" fill="currentColor"/>
+                </svg>
+              </div>
+              <div class="hero-info">
+                <div class="hero-title-row">
+                  <h2 class="hero-title" id="ov-headline">检测中…</h2>
+                  <span class="pill pill-muted" id="ov-badge">检测中</span>
+                </div>
+                <div class="hero-meta" id="ov-meta"></div>
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btn-connect-now" type="button">连接网络</button>
+          </div>
+
+          <div class="group-card">
+            <div class="card-header">
+              <span class="card-title">附近网络</span>
+              <div class="card-header-right">
+                <span class="card-meta" id="wifi-count"></span>
+                <button class="ghost-action" id="btn-join-other" type="button" title="加入其他网络">其他…</button>
+              </div>
+            </div>
+            <div class="wifi-list" id="wifi-list">
+              <div class="empty-hint">扫描中…</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========== PAGE 2: 设置 ========== -->
+        <section class="page" id="page-settings">
+          <div class="group-card">
+            <div class="form-row">
+              <label class="row-label" for="in-ssid">网络名称</label>
+              <input class="apple-input" id="in-ssid" type="text" list="ssid-list" placeholder="选择或输入 Wi-Fi" autocomplete="off" />
+              <datalist id="ssid-list"></datalist>
+            </div>
+
+            <div class="form-row">
+              <label class="row-label" for="in-portal">认证地址</label>
+              <div class="input-with-btn">
+                <input class="apple-input" id="in-portal" type="url" placeholder="留空自动探测" autocomplete="off" />
+                <button class="btn btn-tinted btn-sm" id="btn-probe-inline" type="button">探测</button>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label class="row-label" for="in-account">账号</label>
+              <input class="apple-input" id="in-account" type="text" placeholder="账号 / 学号" autocomplete="username" />
+            </div>
+
+            <div class="form-row">
+              <label class="row-label" for="in-password">密码</label>
+              <div class="input-with-btn">
+                <input class="apple-input" id="in-password" type="password" placeholder="留空不修改" autocomplete="current-password" />
+                <button class="btn btn-secondary btn-sm" id="btn-toggle-pwd" type="button">显示</button>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label class="row-label" for="in-service">运营商</label>
+              <input class="apple-input" id="in-service" type="text" placeholder="可选" autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="group-card">
+            <div class="form-row">
+              <span class="row-label">连接方式</span>
+              <div class="segmented" role="radiogroup" aria-label="连接方式">
+                <label class="seg-opt">
+                  <input type="radio" name="wifi_mode" value="open" checked />
+                  <span>开放网络</span>
+                </label>
+                <label class="seg-opt">
+                  <input type="radio" name="wifi_mode" value="saved" />
+                  <span>已保存</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <span class="row-label">网页认证</span>
+              <label class="apple-switch">
+                <input type="checkbox" id="in-portal-auth" role="switch" switch checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <span class="row-label">后台自动连接</span>
+              <label class="apple-switch">
+                <input type="checkbox" id="toggle-auto" role="switch" switch />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <details class="advanced-disclosure">
+              <summary>高级</summary>
+              <div class="advanced-body">
+                <div class="setting-row compact">
+                  <span class="row-label">开机启动</span>
+                  <label class="apple-switch">
+                    <input type="checkbox" id="toggle-autostart" role="switch" switch />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="form-row compact">
+                  <label class="row-label" for="in-custom-url">自定义接口</label>
+                  <input class="apple-input" id="in-custom-url" type="url" placeholder="可选" />
+                </div>
+                <div class="form-row compact">
+                  <label class="row-label" for="in-custom-user">账号字段</label>
+                  <input class="apple-input" id="in-custom-user" type="text" placeholder="可选" />
+                </div>
+                <div class="form-row compact">
+                  <label class="row-label" for="in-custom-pass">密码字段</label>
+                  <input class="apple-input" id="in-custom-pass" type="text" placeholder="可选" />
+                </div>
+                <div class="adv-links">
+                  <button class="btn btn-secondary btn-sm" id="btn-open-portal" type="button">打开认证页</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-open-log" type="button">日志</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-open-datadir" type="button">数据目录</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-open-wifi" type="button">系统 Wi-Fi</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div class="save-bar">
+            <button class="btn btn-primary" id="btn-save" type="button">保存</button>
+            <button class="btn btn-secondary" id="btn-test-conn" type="button">立即认证</button>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ========== macOS 风格 Wi-Fi 密码弹窗 ========== -->
+  <dialog class="wifi-sheet" id="wifi-join-dialog" closedby="any" aria-labelledby="join-title">
+    <form class="sheet-form" id="join-form" novalidate>
+      <div class="sheet-head">
+        <div class="sheet-icon" aria-hidden="true">
+          <svg viewBox="0 0 28 28" fill="none">
+            <path d="M5 12.2C10 7.7 18 7.7 23 12.2" stroke="white" stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M8.5 16.1C11.5 13.4 16.5 13.4 19.5 16.1" stroke="white" stroke-width="2.4" stroke-linecap="round"/>
+            <circle cx="14" cy="20" r="2" fill="white"/>
+          </svg>
+        </div>
+        <div class="sheet-titles">
+          <h1 class="sheet-title" id="join-title">加入网络</h1>
+          <div class="sheet-sub" id="join-sub"></div>
+        </div>
+      </div>
+
+      <div class="sheet-fields">
+        <div class="sheet-field" id="join-ssid-row" hidden>
+          <label class="sheet-label" for="join-ssid">名称</label>
+          <input class="apple-input sheet-input" id="join-ssid" type="text" placeholder="输入 Wi-Fi 名称" autocomplete="off" />
+        </div>
+
+        <div class="sheet-field" id="join-pwd-row">
+          <label class="sheet-label" for="join-password">密码</label>
+          <div class="sheet-pwd-wrap">
+            <input class="apple-input sheet-input" id="join-password" type="password" placeholder="输入 Wi-Fi 密码" autocomplete="off" autofocus />
+            <button class="sheet-eye" id="btn-join-eye" type="button" aria-label="显示密码">显示</button>
+          </div>
+        </div>
+      </div>
+
+      <p class="sheet-error" id="join-error" role="alert" aria-live="assertive"></p>
+
+      <div class="sheet-actions">
+        <button class="btn btn-secondary" id="btn-join-cancel" type="button">取消</button>
+        <button class="btn btn-primary" id="btn-join-submit" type="submit">加入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

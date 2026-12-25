@@ -1,0 +1,20 @@
+# Build artifacts & release binaries
+/src-tauri/target/
+/src-tauri/gen/
+/dist/
+
+# Local user configs, logs & backups
+config.json
+config.json.bak
+state.json
+heartbeat.json
+*.log
+*.tmp
+*.bak
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
