@@ -29,6 +29,8 @@
     joinContext: null,
     joinBusy: false,
     showNetDetail: false,
+    authFallback: null,
+    diagBusy: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -243,6 +245,7 @@
       joinDialog.close();
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
+      updateAuthFallback(res);
       if (res.status === "need-credentials") {
         $("in-ssid").value = ssid;
         await loadProfileForSsid(ssid);
@@ -302,10 +305,61 @@
     }
   }
 
+  // ---------- Portal Fallback Banner ----------
+  const FALLBACK_IGNORED_STATUSES = new Set([
+    "wifi-bad-key",
+    "need-wifi-password",
+    "enterprise-unsupported",
+    "wifi-connect-failed",
+  ]);
+
+  function updateAuthFallback(res) {
+    if (!res || res.ok) {
+      state.authFallback = null;
+      renderFallbackCard();
+      return;
+    }
+    if (FALLBACK_IGNORED_STATUSES.has(res.status)) {
+      return;
+    }
+    const portalUrl = res.portal_url || state.dashboard?.check?.portal_url || "";
+    state.authFallback = {
+      status: res.status || "",
+      label: res.label || "静默认证未通过",
+      reason: res.reason || "当前网络可能需要验证码、滑块或人工操作，可一键打开认证页完成登录。",
+      protocol: res.protocol || "",
+      portalUrl,
+    };
+    renderFallbackCard();
+  }
+
+  function renderFallbackCard() {
+    const card = $("portal-fallback-card");
+    if (!card) return;
+    const fb = state.authFallback;
+    if (!fb) {
+      card.hidden = true;
+      return;
+    }
+    $("fallback-title").textContent = fb.label;
+    const protoEl = $("fallback-proto");
+    if (fb.protocol) {
+      protoEl.textContent = fb.protocol;
+      protoEl.hidden = false;
+    } else {
+      protoEl.hidden = true;
+    }
+    $("fallback-reason").textContent = fb.reason;
+    card.hidden = false;
+  }
+
   // ---------- Render ----------
   function renderDashboard(data) {
     state.dashboard = data;
     const { wifi, check, autostart, config, last_protocol } = data;
+    if (check.online && state.authFallback) {
+      state.authFallback = null;
+    }
 
     const hero = $("hero-card");
     hero.dataset.state = check.severity;
@@ -375,6 +429,7 @@
     $("toggle-autostart").checked = Boolean(autostart.enabled);
 
     updateSsidDatalist();
+    renderFallbackCard();
     renderWifiList();
   }
 
@@ -555,6 +610,7 @@
       }
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
+      updateAuthFallback(res);
       if (res.status === "need-credentials") {
         $("in-ssid").value = net.ssid;
         await loadProfileForSsid(net.ssid);
@@ -633,6 +689,7 @@
       const res = await invoke("connect_and_login");
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
+      updateAuthFallback(res);
       if (res.status === "need-credentials") {
         const curSsid = state.dashboard?.wifi?.ssid || "";
         if (curSsid) {
@@ -641,6 +698,8 @@
         }
         if (res.portal_url) $("in-portal").value = res.portal_url;
         navigate("settings");
+      } else if (!res.ok && state.currentPage === "settings" && state.authFallback) {
+        navigate("overview");
       }
       await refreshDashboard();
     } catch (e) {
@@ -649,6 +708,59 @@
       state.busy = false;
       btn.disabled = false;
       if (state.dashboard) renderDashboard(state.dashboard);
+    }
+  }
+
+  async function doOpenPortalFallback(mode = "browser") {
+    if (!invoke) return;
+    const explicitUrl =
+      state.authFallback?.portalUrl ||
+      state.dashboard?.check?.portal_url ||
+      $("in-portal")?.value?.trim() ||
+      null;
+    try {
+      const msg = await invoke("open_portal_fallback", {
+        url: explicitUrl,
+        mode,
+      });
+      showToast(msg, "good");
+    } catch (e) {
+      showToast(String(e), "warn");
+    }
+  }
+
+  const diagDialog = $("diag-dialog");
+  if (diagDialog && !("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e) => {
+      const r = diagDialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    diagDialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e); });
+    diagDialog.addEventListener("pointerup", (e) => {
+      if (pressedOutside && outside(e)) diagDialog.close();
+    });
+  }
+
+  async function doExportDiagnostics() {
+    if (!invoke || state.diagBusy) return;
+    state.diagBusy = true;
+    const triggers = [$("btn-fallback-diag"), $("btn-export-diag")].filter(Boolean);
+    triggers.forEach((b) => { b.disabled = true; });
+    showToast("正在采集脱敏诊断信息…", "muted");
+    try {
+      const res = await invoke("export_diagnostics");
+      $("diag-path").textContent = `已保存：${res.path}`;
+      $("diag-preview").value = res.content || "";
+      showToast(res.summary || "已导出脱敏诊断信息", "good");
+      if (diagDialog && !diagDialog.open) {
+        diagDialog.showModal();
+      }
+    } catch (e) {
+      showToast(String(e), "bad");
+    } finally {
+      state.diagBusy = false;
+      triggers.forEach((b) => { b.disabled = false; });
     }
   }
 
@@ -693,6 +805,30 @@
   $("btn-connect-now").addEventListener("click", doHeroAction);
   $("btn-test-conn").addEventListener("click", doConnect);
   $("btn-save").addEventListener("click", doSave);
+
+  $("btn-fallback-browser")?.addEventListener("click", () => doOpenPortalFallback("browser"));
+  $("btn-fallback-webview")?.addEventListener("click", () => doOpenPortalFallback("webview"));
+  $("btn-fallback-diag")?.addEventListener("click", doExportDiagnostics);
+  $("btn-fallback-dismiss")?.addEventListener("click", () => {
+    state.authFallback = null;
+    renderFallbackCard();
+  });
+
+  $("btn-diag-close")?.addEventListener("click", () => diagDialog?.close());
+  $("btn-diag-open-dir")?.addEventListener("click", () => {
+    invoke?.("open_external", { target: "diagnostics-dir" }).catch((e) => showToast(String(e), "warn"));
+  });
+  $("btn-diag-copy")?.addEventListener("click", async () => {
+    const text = $("diag-preview")?.value || "";
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("已复制脱敏诊断信息", "good");
+    } catch (_) {
+      $("diag-preview")?.select();
+      showToast("已选中诊断文本，请按 Ctrl+C 复制", "muted");
+    }
+  });
 
   $("in-ssid").addEventListener("change", () => {
     const val = $("in-ssid").value.trim();
@@ -742,7 +878,9 @@
     }
   });
 
-  $("btn-open-portal").addEventListener("click", () => invoke?.("open_external", { target: "portal" }).catch((e) => showToast(String(e), "warn")));
+  $("btn-open-portal").addEventListener("click", () => doOpenPortalFallback("browser"));
+  $("btn-open-portal-webview")?.addEventListener("click", () => doOpenPortalFallback("webview"));
+  $("btn-export-diag")?.addEventListener("click", doExportDiagnostics);
   $("btn-open-log").addEventListener("click", () => invoke?.("open_external", { target: "log-file" }));
   $("btn-open-datadir").addEventListener("click", () => invoke?.("open_external", { target: "data-dir" }));
   $("btn-open-wifi").addEventListener("click", () => invoke?.("open_external", { target: "wifi-settings" }));
@@ -767,7 +905,7 @@
     // 原生 WlanRegisterNotification 事件实时推送（防抖 250ms，0 轮询延迟）
     let eventTimer = null;
     tauri?.event?.listen?.("wifi-changed", () => {
-      if (joinDialog?.open) return;
+      if (joinDialog?.open || diagDialog?.open) return;
       clearTimeout(eventTimer);
       eventTimer = setTimeout(() => {
         refreshDashboard();
@@ -777,10 +915,10 @@
 
     // 低频兜底刷新（60s），平时完全由系统事件驱动
     setInterval(() => {
-      if (!document.hidden && !joinDialog?.open) refreshDashboard();
+      if (!document.hidden && !joinDialog?.open && !diagDialog?.open) refreshDashboard();
     }, 60000);
     setInterval(() => {
-      if (!document.hidden && !joinDialog?.open && state.currentPage === "overview") rescanWifi(true);
+      if (!document.hidden && !joinDialog?.open && !diagDialog?.open && state.currentPage === "overview") rescanWifi(true);
     }, 30000);
   }
 })();

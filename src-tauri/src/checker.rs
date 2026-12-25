@@ -5,8 +5,10 @@
 //! 离线时也在单次超时窗口内给出精确分类（redirect / hijack / dns-error / timeout / refused / tls-error）。
 
 use crate::config::{CheckTarget, Config};
+use regex::Regex;
 use reqwest::redirect::Policy;
 use serde::Serialize;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
@@ -91,6 +93,135 @@ pub fn build_http_client(cfg: &Config, timeout_secs: u64, insecure: bool) -> Res
     builder.build().map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
 }
 
+fn decode_basic_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+        .replace("&#X26;", "&")
+        .trim()
+        .to_string()
+}
+
+fn resolve_http_redirect(raw: &str, base_url: &str) -> Option<String> {
+    let cleaned = decode_basic_html_entities(raw);
+    if cleaned.is_empty()
+        || cleaned.starts_with('#')
+        || cleaned.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("about:")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+    {
+        return None;
+    }
+
+    let parsed = url::Url::parse(&cleaned).or_else(|_| {
+        url::Url::parse(base_url).and_then(|base| base.join(&cleaned))
+    }).ok()?;
+
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some_and(|h| !h.is_empty()) => {
+            Some(parsed.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// 从 HTTP 200 HTML 响应体中提取 `<meta http-equiv="refresh">` 或常见 JS 跳转目标，
+/// 返回 `("meta-refresh" | "js-redirect", resolved_url)`。
+pub fn extract_html_redirect(html: &str, base_url: &str) -> Option<(&'static str, String)> {
+    static META_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static META_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static META_URL_RE: OnceLock<Regex> = OnceLock::new();
+    static JS_ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
+    static JS_CALL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let meta_tag_re = META_TAG_RE.get_or_init(|| Regex::new(r"(?is)<meta\b([^>]+)>").unwrap());
+    let meta_attr_re = META_ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#).unwrap()
+    });
+    let meta_url_re = META_URL_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\burl\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))"#).unwrap()
+    });
+
+    for cap in meta_tag_re.captures_iter(html) {
+        let mut is_refresh = false;
+        let mut content = String::new();
+        for attr in meta_attr_re.captures_iter(&cap[1]) {
+            let key = attr[1].to_ascii_lowercase();
+            let val = attr
+                .get(2)
+                .or_else(|| attr.get(3))
+                .or_else(|| attr.get(4))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            if key == "http-equiv" && val.trim().eq_ignore_ascii_case("refresh") {
+                is_refresh = true;
+            } else if key == "content" {
+                content = val.to_string();
+            }
+        }
+        if is_refresh && !content.is_empty() {
+            if let Some(ucap) = meta_url_re.captures(&content) {
+                let raw = ucap
+                    .get(1)
+                    .or_else(|| ucap.get(2))
+                    .or_else(|| ucap.get(3))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                if let Some(resolved) = resolve_http_redirect(raw, base_url) {
+                    return Some(("meta-refresh", resolved));
+                }
+            }
+        }
+    }
+
+    let js_assign_re = JS_ASSIGN_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)(?:^|[^\w$.])(?:(?:window|top|self|parent|document)\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*(?:"([^"<>]+)"|'([^'<>]+)')"#,
+        )
+        .unwrap()
+    });
+    for cap in js_assign_re.captures_iter(html) {
+        let raw = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if let Some(resolved) = resolve_http_redirect(raw, base_url) {
+            return Some(("js-redirect", resolved));
+        }
+    }
+
+    let js_call_re = JS_CALL_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)(?:^|[^\w$.])(?:(?:window|top|self|parent|document)\s*\.\s*)?location\s*\.\s*(?:replace|assign)\s*\(\s*(?:"([^"<>]+)"|'([^'<>]+)')\s*\)"#,
+        )
+        .unwrap()
+    });
+    for cap in js_call_re.captures_iter(html) {
+        let raw = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if let Some(resolved) = resolve_http_redirect(raw, base_url) {
+            return Some(("js-redirect", resolved));
+        }
+    }
+
+    None
+}
+
+/// 从 HTTP 200 HTML 响应体中提取门户跳转链接（若未匹配则返回 `None`）。
+pub fn extract_html_redirect_url(html: &str, base_url: &str) -> Option<String> {
+    extract_html_redirect(html, base_url).map(|(_, url)| url)
+}
+
 enum ProbeOutcome {
     Online { detail: String, status: u16 },
     Redirect { portal: String, status: u16 },
@@ -98,7 +229,7 @@ enum ProbeOutcome {
     Error { kind: &'static str, detail: String },
 }
 
-fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
+pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
     let msg = err.to_string().to_lowercase();
     if err.is_timeout() {
         "timeout"
@@ -152,12 +283,13 @@ async fn probe_one(client: reqwest::Client, target: CheckTarget) -> ProbeOutcome
 
     let bytes = resp.bytes().await.unwrap_or_default();
     let body = String::from_utf8_lossy(&bytes);
+    let body_lower = body.to_lowercase();
 
     let matched = if target.expect_status > 0 && status == target.expect_status {
         target.expect_text.is_empty()
-            || body.to_lowercase().contains(&target.expect_text.to_lowercase())
+            || body_lower.contains(&target.expect_text.to_lowercase())
     } else if !target.expect_text.is_empty() {
-        status == 200 && body.to_lowercase().contains(&target.expect_text.to_lowercase())
+        status == 200 && body_lower.contains(&target.expect_text.to_lowercase())
     } else {
         status == 200
     };
@@ -169,14 +301,18 @@ async fn probe_one(client: reqwest::Client, target: CheckTarget) -> ProbeOutcome
         };
     }
 
+    let extracted_redirect = extract_html_redirect_url(&body, &final_url);
     let looks_html = ctype.contains("text/html")
-        || body.to_lowercase().contains("<html")
-        || body.to_lowercase().contains("<form")
-        || body.to_lowercase().contains("<!doctype");
+        || body_lower.contains("<html")
+        || body_lower.contains("<form")
+        || body_lower.contains("<!doctype")
+        || body_lower.contains("<script")
+        || body_lower.contains("<meta")
+        || extracted_redirect.is_some();
 
     if status == 200 && !bytes.is_empty() && looks_html {
         return ProbeOutcome::Hijack {
-            portal: final_url,
+            portal: extracted_redirect.unwrap_or(final_url),
             status,
         };
     }
@@ -246,4 +382,65 @@ pub async fn check_online(cfg: &Config, timeout_override: Option<u64>) -> CheckR
     }
     let (kind, detail) = first_err.unwrap_or(("unreachable", "所有探测目标均不可达".into()));
     CheckResult::unavailable(kind, detail, elapsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_meta_refresh_redirect_and_decodes_entities() {
+        let html = r#"<html><head><meta http-equiv="refresh" content="0; url=http://10.0.0.1/eportal/index.jsp?wlanuserip=10.1.2.3&amp;wlanacname=AC1"></head></html>"#;
+        let (kind, url) =
+            extract_html_redirect(html, "http://www.msftconnecttest.com/connecttest.txt").unwrap();
+        assert_eq!(kind, "meta-refresh");
+        assert_eq!(
+            url,
+            "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.1.2.3&wlanacname=AC1"
+        );
+    }
+
+    #[test]
+    fn extracts_meta_refresh_with_reversed_attributes_and_relative_url() {
+        let html = r#"<META CONTENT="1;URL='/portal/login.html?ac_id=2'" HTTP-EQUIV="Refresh">"#;
+        let url = extract_html_redirect_url(html, "http://172.16.0.1/check").unwrap();
+        assert_eq!(url, "http://172.16.0.1/portal/login.html?ac_id=2");
+    }
+
+    #[test]
+    fn extracts_js_location_redirects() {
+        let cases = [
+            (
+                r#"<script>top.location.href='http://10.2.3.4/eportal/index.jsp?a=1&b=2';</script>"#,
+                "http://10.2.3.4/eportal/index.jsp?a=1&b=2",
+            ),
+            (
+                r#"<script>window.location = "http://portal.school.edu/srun_portal_pc?ac_id=1";</script>"#,
+                "http://portal.school.edu/srun_portal_pc?ac_id=1",
+            ),
+            (
+                r#"<script>location.replace('https://auth.campus.edu:8443/login');</script>"#,
+                "https://auth.campus.edu:8443/login",
+            ),
+            (
+                r#"<script>self.location.assign("/drcom/login");</script>"#,
+                "http://10.0.0.1/drcom/login",
+            ),
+        ];
+
+        for (html, expected) in cases {
+            let (kind, url) = extract_html_redirect(html, "http://10.0.0.1/probe").unwrap();
+            assert_eq!(kind, "js-redirect");
+            assert_eq!(url, expected);
+        }
+    }
+
+    #[test]
+    fn rejects_non_http_and_invalid_redirects() {
+        let html = r#"<script>window.location.href = "javascript:void(0)";</script>"#;
+        assert!(extract_html_redirect_url(html, "http://10.0.0.1/probe").is_none());
+
+        let html2 = r#"<script>if (location.href == "http://10.0.0.1/a") {}</script>"#;
+        assert!(extract_html_redirect_url(html2, "http://10.0.0.1/probe").is_none());
+    }
 }

@@ -1,12 +1,12 @@
 [package]
-name = "campusnet"
+name = "airpass"
 version = "4.1.0"
 description = "AirPass — Fast Apple-style multi-protocol Wi-Fi & captive-portal assistant (Rust + Tauri v2)"
 authors = ["AirPass Contributors"]
 edition = "2021"
 
 [lib]
-name = "campusnet_lib"
+name = "airpass_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]

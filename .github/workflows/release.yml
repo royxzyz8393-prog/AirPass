@@ -41,7 +41,7 @@ jobs:
           $ver = $tag.TrimStart("v")
           $outDir = "dist\AirPass"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          Copy-Item "src-tauri\target\release\campusnet.exe" "$outDir\AirPass.exe" -Force
+          Copy-Item "src-tauri\target\release\airpass.exe" "$outDir\AirPass.exe" -Force
           $loader = Get-ChildItem "src-tauri\target\release\build" -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
           if ($loader) { Copy-Item $loader.FullName "$outDir\WebView2Loader.dll" -Force }
           if (Test-Path "scripts\创建桌面快捷方式.bat") {

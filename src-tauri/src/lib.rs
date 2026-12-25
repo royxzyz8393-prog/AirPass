@@ -6,6 +6,7 @@ pub mod autostart;
 pub mod checker;
 pub mod config;
 pub mod crypto;
+pub mod diagnostics;
 pub mod drcom;
 pub mod protocols;
 pub mod wifi;
@@ -656,12 +657,134 @@ async fn set_autostart(enabled: bool) -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
+fn open_target_externally(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ptr;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let path: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("打开外部目标失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("打开外部目标失败：{e}"))?;
+        Ok(())
+    }
+}
+
+fn validate_http_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| "无效的认证页面地址".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some_and(|h| !h.is_empty()) => Ok(parsed),
+        _ => Err("仅允许打开 http:// 或 https:// 认证地址".into()),
+    }
+}
+
+async fn resolve_portal_target_url(explicit: Option<&str>) -> Result<url::Url, String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_http_url(raw);
+    }
+    let cfg = Config::load().unwrap_or_default();
+    let snap = tokio::task::spawn_blocking(wifi::snapshot)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(prof_url) = cfg
+        .profile_for(&snap.ssid)
+        .map(|p| p.portal_url)
+        .filter(|u| !u.is_empty())
+    {
+        if let Ok(parsed) = validate_http_url(&prof_url) {
+            return Ok(parsed);
+        }
+    }
+    let c = checker::check_online(&cfg, Some(4)).await;
+    if !c.portal_url.is_empty() {
+        return validate_http_url(&c.portal_url);
+    }
+    if !cfg.portal_url.is_empty() {
+        return validate_http_url(&cfg.portal_url);
+    }
+    Err("未发现认证地址，请先点击「探测」或确认已连接需要认证的网络。".into())
+}
+
+#[tauri::command]
+async fn open_portal_fallback(
+    app: AppHandle,
+    url: Option<String>,
+    mode: Option<String>,
+) -> Result<String, String> {
+    let parsed = resolve_portal_target_url(url.as_deref()).await?;
+    let use_webview = mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("webview"));
+
+    if use_webview {
+        if let Some(win) = app.get_webview_window("portal-auth") {
+            let _ = win.navigate(parsed);
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        } else {
+            tauri::WebviewWindowBuilder::new(
+                &app,
+                "portal-auth",
+                tauri::WebviewUrl::External(parsed),
+            )
+            .title("AirPass · 网页认证")
+            .inner_size(960.0, 680.0)
+            .center()
+            .resizable(true)
+            .build()
+            .map_err(|e| format!("打开内置认证窗口失败：{e}"))?;
+        }
+        Ok("已在内置窗口打开认证页".into())
+    } else {
+        open_target_externally(parsed.as_str())?;
+        Ok("已在系统浏览器打开认证页".into())
+    }
+}
+
+#[tauri::command]
+async fn export_diagnostics() -> Result<diagnostics::DiagnosticExportResult, String> {
+    let cfg = Config::load().unwrap_or_default();
+    diagnostics::export_diagnostics_file(&cfg).await
+}
+
 #[tauri::command]
 async fn open_external(target: String) -> Result<(), String> {
     let resolved = match target.as_str() {
         "wifi-settings" => "ms-settings:network-wifi".to_string(),
         "data-dir" => {
             let dir = config::data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            dir.to_string_lossy().to_string()
+        }
+        "diagnostics-dir" => {
+            let dir = diagnostics::diagnostics_dir();
             let _ = std::fs::create_dir_all(&dir);
             dir.to_string_lossy().to_string()
         }
@@ -675,47 +798,11 @@ async fn open_external(target: String) -> Result<(), String> {
             }
             file.to_string_lossy().to_string()
         }
-        "portal" => {
-            let cfg = Config::load().unwrap_or_default();
-            let snap = wifi::snapshot();
-            let prof_url = cfg
-                .profile_for(&snap.ssid)
-                .map(|p| p.portal_url)
-                .unwrap_or_default();
-            if !prof_url.is_empty() {
-                prof_url
-            } else {
-                let c = checker::check_online(&cfg, Some(4)).await;
-                if !c.portal_url.is_empty() {
-                    c.portal_url
-                } else {
-                    return Err("未发现认证地址，请先点击「探测」。".into());
-                }
-            }
-        }
-        other => other.to_string(),
+        "portal" => resolve_portal_target_url(None).await?.to_string(),
+        other => validate_http_url(other)?.to_string(),
     };
 
-    #[cfg(windows)]
-    {
-        use std::ptr;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let path: Vec<u16> = resolved.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            ShellExecuteW(
-                ptr::null_mut(),
-                op.as_ptr(),
-                path.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-    Ok(())
+    open_target_externally(&resolved)
 }
 
 #[tauri::command]
@@ -829,6 +916,8 @@ pub fn run_gui() {
             toggle_auto_connect,
             save_settings,
             set_autostart,
+            open_portal_fallback,
+            export_diagnostics,
             open_external,
         ])
         .run(tauri::generate_context!())

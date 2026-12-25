@@ -1,8 +1,8 @@
-//! CampusNet V4 单二进制入口：支持 GUI 桌面模式与零弹窗后台守护/CLI 模式。
+//! AirPass 单二进制入口：支持 GUI 桌面模式与零弹窗后台守护/CLI 模式。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use campusnet_lib::{auth, autostart, checker, config};
+use airpass_lib::{auth, autostart, checker, config};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,5 +43,5 @@ fn main() {
         std::process::exit(if res.ok { 0 } else { 1 });
     }
 
-    campusnet_lib::run_gui();
+    airpass_lib::run_gui();
 }
