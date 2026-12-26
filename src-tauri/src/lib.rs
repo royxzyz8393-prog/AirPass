@@ -13,7 +13,6 @@ pub mod wifi;
 
 use config::{Config, NetworkProfile};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -100,8 +99,7 @@ pub struct AuthLogEvent {
 }
 
 fn to_ui_config(cfg: &Config) -> UiConfig {
-    let active_prof = cfg.profile_for(&cfg.wifi_ssid);
-    let (
+    let NetworkProfile {
         portal_url,
         username,
         password_enc,
@@ -109,27 +107,8 @@ fn to_ui_config(cfg: &Config) -> UiConfig {
         connect_mode,
         portal_auth_enabled,
         custom,
-    ) = if let Some(p) = active_prof {
-        (
-            p.portal_url,
-            p.username,
-            p.password_enc,
-            p.service_option,
-            p.connect_mode,
-            p.portal_auth_enabled,
-            p.custom,
-        )
-    } else {
-        (
-            cfg.portal_url.clone(),
-            cfg.username.clone(),
-            cfg.password_enc.clone(),
-            cfg.service_option.clone(),
-            cfg.wifi_connect_mode.clone(),
-            cfg.portal_auth_enabled,
-            cfg.custom.clone(),
-        )
-    };
+        ..
+    } = cfg.profile_for(&cfg.wifi_ssid).unwrap_or_default();
 
     let has_password = !password_enc.is_empty();
     let password_valid = has_password && crypto::unprotect(&password_enc).is_ok();
@@ -169,7 +148,7 @@ fn emit_log(app: &AppHandle, text: &str, level: &str) {
 
 #[tauri::command]
 async fn get_dashboard(app: AppHandle) -> Result<DashboardSnapshot, String> {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load()?;
     let cfg_for_check = cfg.clone();
     let (wifi_res, check_res, daemon_res, auto_res) = tokio::join!(
         tokio::task::spawn_blocking(wifi::snapshot),
@@ -224,7 +203,7 @@ async fn get_dashboard(app: AppHandle) -> Result<DashboardSnapshot, String> {
 
 #[tauri::command]
 async fn get_profile(ssid: String) -> Result<UiProfile, String> {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load()?;
     let key = ssid.trim().to_string();
     if let Some(p) = cfg.profile_for(&key) {
         let has_password = !p.password_enc.is_empty();
@@ -271,7 +250,7 @@ async fn scan_wifi(active: Option<bool>) -> Result<wifi::ScanResult, String> {
 
 #[tauri::command]
 async fn check_network() -> Result<checker::CheckResult, String> {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load()?;
     Ok(checker::check_online(&cfg, Some(5)).await)
 }
 
@@ -281,15 +260,12 @@ async fn probe_portal_cmd(
     ssid: Option<String>,
 ) -> Result<auth::ProbeResult, String> {
     emit_log(&app, "正在探测认证门户…", "muted");
-    let mut cfg = Config::load().unwrap_or_default();
-    let target_ssid = ssid.unwrap_or_else(|| {
-        let snap = wifi::snapshot();
-        if snap.connected {
-            snap.ssid
-        } else {
-            cfg.wifi_ssid.clone()
-        }
-    });
+    let cfg = Config::load()?;
+    let snap = wifi::snapshot();
+    let target_ssid = ssid.unwrap_or_else(|| snap.ssid.clone());
+    if !snap.is_connected_to(&target_ssid) {
+        return Err("请先连接要探测的 Wi-Fi".into());
+    }
     let res = auth::probe_portal_for_ssid(&cfg, &target_ssid).await;
     if res.ok && !res.url.is_empty() {
         emit_log(
@@ -297,10 +273,6 @@ async fn probe_portal_cmd(
             &format!("已发现 {}：{}", res.portal_type, res.url),
             "good",
         );
-        if target_ssid.is_empty() && cfg.portal_url.is_empty() {
-            cfg.portal_url = res.url.clone();
-            let _ = cfg.save();
-        }
     } else {
         emit_log(
             &app,
@@ -311,42 +283,32 @@ async fn probe_portal_cmd(
     Ok(res)
 }
 
-/// 直接连接附近 Wi-Fi 列表中的任意网络（支持陌生加密网络输入密码、隐藏网络直连、以及连上后自动门户认证）。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WifiJoin {
+    ssid: String,
+    ssid_bytes: Option<Vec<u8>>,
+    secured: bool,
+    has_profile: bool,
+    profile_name: Option<String>,
+    auth_type: String,
+    cipher_type: String,
+    passphrase: Option<String>,
+}
+
+/// 直接连接附近 Wi-Fi 列表中的任意网络。
 #[tauri::command]
 async fn connect_wifi_network(
     app: AppHandle,
-    ssid: String,
-    secured: Option<bool>,
-    has_profile: Option<bool>,
-    profile_name: Option<String>,
-    auth_type: Option<String>,
-    cipher_type: Option<String>,
-    passphrase: Option<String>,
+    request: WifiJoin,
 ) -> Result<auth::AuthResult, String> {
-    let target = ssid.trim().to_string();
+    let target = request.ssid.trim().to_string();
     if target.is_empty() {
         return Err("请输入网络名称".into());
     }
+    let key = request.passphrase.as_deref().unwrap_or("");
 
-    let key_trimmed = passphrase.as_deref().unwrap_or("").to_string();
-    let is_secured = secured.unwrap_or(!key_trimmed.is_empty());
-    let has_saved = has_profile.unwrap_or(false);
-    let auth_str = auth_type.unwrap_or_else(|| {
-        if is_secured {
-            "WPA2PSK".into()
-        } else {
-            "open".into()
-        }
-    });
-    let cipher_str = cipher_type.unwrap_or_else(|| {
-        if is_secured {
-            "AES".into()
-        } else {
-            "none".into()
-        }
-    });
-
-    if auth_str == "enterprise" && !has_saved {
+    if request.auth_type == "enterprise" && !request.has_profile {
         return Ok(auth::AuthResult {
             ok: false,
             status: "enterprise-unsupported".into(),
@@ -362,7 +324,7 @@ async fn connect_wifi_network(
     }
 
     // 陌生加密网络未传密码时，要求前端弹出原生密码输入框
-    if is_secured && !has_saved && key_trimmed.is_empty() {
+    if request.secured && !request.has_profile && key.is_empty() {
         return Ok(auth::AuthResult {
             ok: false,
             status: "need-wifi-password".into(),
@@ -377,7 +339,7 @@ async fn connect_wifi_network(
         });
     }
 
-    if !key_trimmed.is_empty() && key_trimmed.len() < 8 {
+    if !key.is_empty() && key.len() < 8 {
         return Ok(auth::AuthResult {
             ok: false,
             status: "wifi-bad-key".into(),
@@ -392,98 +354,23 @@ async fn connect_wifi_network(
         });
     }
 
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load()?;
     emit_log(&app, &format!("正在连接 {target}…"), "muted");
 
-    let t_clone = target.clone();
-    let a_clone = auth_str.clone();
-    let c_clone = cipher_str.clone();
-    let k_clone = if key_trimmed.is_empty() {
-        None
-    } else {
-        Some(key_trimmed.clone())
-    };
-    let p_clone = profile_name.clone();
-    let used_new_key = k_clone.is_some();
-
-    let conn_res = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        let passphrase = request.passphrase.map(zeroize::Zeroizing::new);
         wifi::connect_wifi_with_key(
-            &t_clone,
-            &a_clone,
-            &c_clone,
-            k_clone.as_deref(),
-            p_clone.as_deref(),
+            &request.ssid,
+            request.ssid_bytes.as_deref(),
+            &request.auth_type,
+            &request.cipher_type,
+            passphrase.as_ref().map(|s| s.as_str()),
+            request.profile_name.as_deref(),
         )
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())??;
 
-    if let Err(err) = conn_res {
-        return Ok(auth::AuthResult {
-            ok: false,
-            status: if used_new_key {
-                "wifi-bad-key".into()
-            } else {
-                "wifi-connect-failed".into()
-            },
-            label: "连接失败".into(),
-            severity: "bad".into(),
-            reason: err,
-            advice: String::new(),
-            strategy: String::new(),
-            protocol: String::new(),
-            portal_url: String::new(),
-            bad_credentials: used_new_key,
-        });
-    }
-
-    // 等待无线网卡完成关联（新密码握手需要稍长时间，最多 ~6.4 秒；已保存/开放最多 ~4 秒）
-    let max_polls = if used_new_key { 16 } else { 10 };
-    let mut associated = false;
-    for _ in 0..max_polls {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let snap = tokio::task::spawn_blocking(wifi::snapshot)
-            .await
-            .map_err(|e| e.to_string())?;
-        if snap.connected && snap.ssid == target {
-            associated = true;
-            break;
-        }
-    }
-
-    if !associated {
-        if used_new_key {
-            // 握手失败时清除刚写入的错误配置，确保下次仍能干净重输密码
-            let del_target = target.clone();
-            let _ = tokio::task::spawn_blocking(move || wifi::forget_wifi(&del_target, None)).await;
-            return Ok(auth::AuthResult {
-                ok: false,
-                status: "wifi-bad-key".into(),
-                label: "无法加入网络".into(),
-                severity: "bad".into(),
-                reason: "密码可能不正确或网络无响应，请重新输入".into(),
-                advice: String::new(),
-                strategy: String::new(),
-                protocol: String::new(),
-                portal_url: String::new(),
-                bad_credentials: true,
-            });
-        }
-        return Ok(auth::AuthResult {
-            ok: false,
-            status: "wifi-connect-failed".into(),
-            label: "连接超时".into(),
-            severity: "warn".into(),
-            reason: format!("未能连上 {target}，可尝试忽略后重新输入密码"),
-            advice: String::new(),
-            strategy: String::new(),
-            protocol: String::new(),
-            portal_url: String::new(),
-            bad_credentials: false,
-        });
-    }
-
-    // 已成功连上 Wi-Fi，稍微等待 DHCP 分配后检测外网与 Captive Portal
     let check = checker::check_online(&cfg, Some(4)).await;
     if check.online {
         return Ok(auth::AuthResult {
@@ -548,27 +435,32 @@ async fn set_wifi_auto_connect(
 }
 
 #[tauri::command]
-async fn connect_and_login(app: AppHandle) -> Result<auth::AuthResult, String> {
+async fn connect_and_login(app: AppHandle, ssid: String) -> Result<auth::AuthResult, String> {
     let cfg = Config::load()?;
     let snap = tokio::task::spawn_blocking(wifi::snapshot)
         .await
         .map_err(|e| e.to_string())?;
 
-    let active_ssid = if snap.connected && !snap.ssid.is_empty() {
-        snap.ssid.clone()
-    } else if !cfg.wifi_ssid.is_empty() {
-        let ssid = cfg.wifi_ssid.clone();
+    if !snap.is_connected_to(&ssid) {
+        if snap.connected || ssid.is_empty() || ssid != cfg.wifi_ssid {
+            return Err("Wi-Fi 已切换或未连接，请刷新后重试".into());
+        }
+        let target = ssid.clone();
         let mode = cfg.wifi_connect_mode.clone();
         emit_log(&app, &format!("正在连接 {ssid}…"), "muted");
-        let _ = tokio::task::spawn_blocking(move || wifi::connect_wifi(&ssid, &mode)).await;
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        cfg.wifi_ssid.clone()
-    } else {
-        String::new()
-    };
+        tokio::task::spawn_blocking(move || {
+            let scan = wifi::scan_networks();
+            wifi::connect_wifi(
+                &target,
+                &mode,
+                scan.networks.iter().find(|n| n.ssid == target),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
 
-    let res =
-        auth::run_login_for_ssid(&cfg, &active_ssid, &|text, lvl| emit_log(&app, text, lvl)).await;
+    let res = auth::run_login_for_ssid(&cfg, &ssid, &|text, lvl| emit_log(&app, text, lvl)).await;
     emit_log(
         &app,
         &format!("{}：{}", res.label, res.reason),
@@ -579,17 +471,17 @@ async fn connect_and_login(app: AppHandle) -> Result<auth::AuthResult, String> {
 
 #[tauri::command]
 async fn set_target_ssid(ssid: String) -> Result<UiConfig, String> {
-    let mut cfg = Config::load().unwrap_or_default();
-    cfg.wifi_ssid = ssid.trim().to_string();
+    let mut cfg = Config::load()?;
+    cfg.select_target(ssid.trim())?;
     cfg.save()?;
     Ok(to_ui_config(&cfg))
 }
 
 #[tauri::command]
 async fn toggle_auto_connect(enabled: bool) -> Result<UiConfig, String> {
-    let mut cfg = Config::load().unwrap_or_default();
+    let mut cfg = Config::load()?;
     if enabled && !cfg.is_configured() {
-        return Err("请先在「设置」中配置至少一个网络的账号与密码。".into());
+        return Err("请先为后台目标网络配置账号与密码。".into());
     }
     cfg.auto_enabled = enabled;
     cfg.save()?;
@@ -601,68 +493,42 @@ async fn toggle_auto_connect(enabled: bool) -> Result<UiConfig, String> {
 
 #[tauri::command]
 async fn save_settings(payload: SaveSettingsPayload) -> Result<UiConfig, String> {
-    let mut cfg = Config::load().unwrap_or_default();
-    let ssid = payload.wifi_ssid.trim().to_string();
+    let mut cfg = Config::load()?;
+    let ssid = payload.wifi_ssid.trim();
+    if ssid.is_empty() {
+        return Err("请先选择或输入网络名称。".into());
+    }
     let connect_mode = if payload.wifi_connect_mode == "saved" {
         "saved".to_string()
     } else {
         "open".to_string()
     };
 
-    // 解析新密码或保留该 SSID 原密码
-    let existing_pw_enc = cfg
-        .profile_for(&ssid)
-        .map(|p| p.password_enc)
-        .unwrap_or_default();
-
-    let final_pw_enc = if !payload.password.is_empty() {
-        let pw = payload.password.clone();
-        tokio::task::spawn_blocking(move || crypto::protect(&pw))
+    let mut profile = cfg.profile_for(ssid).unwrap_or_default();
+    if !payload.password.is_empty() {
+        let pw = zeroize::Zeroizing::new(payload.password);
+        profile.password_enc = tokio::task::spawn_blocking(move || crypto::protect(&pw))
             .await
-            .map_err(|e| e.to_string())??
-    } else {
-        existing_pw_enc
-    };
-
-    let mut custom = config::CustomLogin::default();
-    custom.url = payload.custom_url.trim().to_string();
-    custom.username_field = payload.custom_user.trim().to_string();
-    custom.password_field = payload.custom_password.trim().to_string();
-    custom.enabled = !custom.url.is_empty();
-
-    if !ssid.is_empty() {
-        let profile = NetworkProfile {
-            portal_url: payload.portal_url.trim().to_string(),
-            username: payload.username.trim().to_string(),
-            password_enc: final_pw_enc.clone(),
-            service_option: payload.service_option.trim().to_string(),
-            connect_mode: connect_mode.clone(),
-            portal_auth_enabled: payload.portal_auth_enabled,
-            detected_protocol: cfg
-                .profiles
-                .get(&ssid)
-                .map(|p| p.detected_protocol.clone())
-                .unwrap_or_default(),
-            custom: custom.clone(),
-        };
-        cfg.upsert_profile(&ssid, profile);
+            .map_err(|e| e.to_string())??;
     }
+    profile.portal_url = payload.portal_url;
+    profile.username = payload.username;
+    profile.service_option = payload.service_option;
+    profile.connect_mode = connect_mode;
+    profile.portal_auth_enabled = payload.portal_auth_enabled;
+    profile.custom.url = payload.custom_url.trim().to_string();
+    profile.custom.username_field = payload.custom_user.trim().to_string();
+    profile.custom.password_field = payload.custom_password.trim().to_string();
+    profile.custom.enabled = !profile.custom.url.is_empty();
+    cfg.upsert_profile(ssid, profile);
 
-    // 同步顶层默认字段（兼容 3.x 配置与 CLI --once）
-    if ssid.is_empty() || cfg.wifi_ssid.is_empty() || ssid == cfg.wifi_ssid {
-        cfg.wifi_ssid = ssid;
-        cfg.wifi_connect_mode = connect_mode;
-        cfg.portal_auth_enabled = payload.portal_auth_enabled;
+    if cfg.wifi_ssid.is_empty() || ssid == cfg.wifi_ssid {
+        cfg.select_target(ssid)?;
         cfg.browser_fallback = payload.browser_fallback;
-        cfg.portal_url = payload.portal_url.trim().to_string();
-        cfg.username = payload.username.trim().to_string();
-        cfg.service_option = payload.service_option.trim().to_string();
-        cfg.password_enc = final_pw_enc;
         cfg.autofill_click = payload.autofill_click;
         cfg.user_selector = payload.user_selector.trim().to_string();
         cfg.password_selector = payload.password_selector.trim().to_string();
         cfg.submit_selector = payload.submit_selector.trim().to_string();
-        cfg.custom = custom;
     }
 
     if payload.enable_auto {
@@ -728,14 +594,17 @@ fn validate_http_url(raw: &str) -> Result<url::Url, String> {
     }
 }
 
-async fn resolve_portal_target_url(explicit: Option<&str>) -> Result<url::Url, String> {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return validate_http_url(raw);
-    }
-    let cfg = Config::load().unwrap_or_default();
+async fn resolve_portal_target_url(
+    explicit: Option<&str>,
+    ssid: Option<&str>,
+) -> Result<url::Url, String> {
     let snap = tokio::task::spawn_blocking(wifi::snapshot)
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(raw) = explicit.filter(|_| ssid.is_some_and(|s| snap.is_connected_to(s))) {
+        return validate_http_url(raw);
+    }
+    let cfg = Config::load()?;
     if let Some(prof_url) = cfg
         .profile_for(&snap.ssid)
         .map(|p| p.portal_url)
@@ -749,9 +618,6 @@ async fn resolve_portal_target_url(explicit: Option<&str>) -> Result<url::Url, S
     if !c.portal_url.is_empty() {
         return validate_http_url(&c.portal_url);
     }
-    if !cfg.portal_url.is_empty() {
-        return validate_http_url(&cfg.portal_url);
-    }
     Err("未发现认证地址，请先点击「探测」或确认已连接需要认证的网络。".into())
 }
 
@@ -759,9 +625,10 @@ async fn resolve_portal_target_url(explicit: Option<&str>) -> Result<url::Url, S
 async fn open_portal_fallback(
     app: AppHandle,
     url: Option<String>,
+    ssid: Option<String>,
     mode: Option<String>,
 ) -> Result<String, String> {
-    let parsed = resolve_portal_target_url(url.as_deref()).await?;
+    let parsed = resolve_portal_target_url(url.as_deref(), ssid.as_deref()).await?;
     let use_webview = mode
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("webview"));
@@ -794,7 +661,7 @@ async fn open_portal_fallback(
 
 #[tauri::command]
 async fn export_diagnostics() -> Result<diagnostics::DiagnosticExportResult, String> {
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load()?;
     diagnostics::export_diagnostics_file(&cfg).await
 }
 
@@ -822,7 +689,7 @@ async fn open_external(target: String) -> Result<(), String> {
             }
             file.to_string_lossy().to_string()
         }
-        "portal" => resolve_portal_target_url(None).await?.to_string(),
+        "portal" => resolve_portal_target_url(None, None).await?.to_string(),
         other => validate_http_url(other)?.to_string(),
     };
 
@@ -911,7 +778,7 @@ pub fn run_gui() {
             }
             let _tray = builder.build(app)?;
 
-            // 原生 WlanRegisterNotification：Wi-Fi 切换 0ms 推送到前端并同步托盘提示
+            // 原生 WlanRegisterNotification：Wi-Fi 切换时推送到前端并同步托盘提示
             let app_handle = app.handle().clone();
             wifi::spawn_wlan_watcher(move |kind| {
                 let _ = app_handle.emit("wifi-changed", kind);

@@ -5,13 +5,13 @@ use super::xml_escape;
 
 /// 构造 Windows WLANProfile v1 XML（支持 Open / WPAPSK / WPA2PSK / WPA3SAE，自动适配中文 SSID 十六进制编码）。
 pub fn build_wlan_profile_xml(
-    ssid: &str,
+    ssid: &[u8],
     auth_type: &str,
     cipher_type: &str,
     passphrase: Option<&str>,
 ) -> String {
-    let hex: String = ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
-    let escaped_ssid = xml_escape(ssid);
+    let hex: String = ssid.iter().map(|b| format!("{b:02X}")).collect();
+    let escaped_ssid = xml_escape(&super::decode_ssid(ssid));
     let key = passphrase.unwrap_or("");
 
     if key.is_empty() || auth_type.eq_ignore_ascii_case("open") {
@@ -146,14 +146,21 @@ pub(super) unsafe fn read_profile_xml(
     Some(xml)
 }
 
-/// 纯原生 Win32 `WlanConnect` 发起连接（零子进程，天然支持中文/空格/引号 SSID）。
+/// 已有档案按名称连接，新密钥仅在确认关联后保存，失败时不改动任何已有档案。
 #[cfg(windows)]
-fn native_wlan_connect_profile(profile_name: &str) -> Result<bool, String> {
+fn native_wlan_connect_profile(
+    target: &str,
+    profile_name: &str,
+    temporary_xml: Option<&str>,
+    ssid_bytes: Option<&[u8]>,
+) -> Result<bool, String> {
     use std::ptr;
     use windows_sys::Win32::NetworkManagement::WiFi::{
-        dot11_BSS_type_infrastructure, wlan_connection_mode_profile, WlanCloseHandle, WlanConnect,
-        WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WLAN_CONNECTION_PARAMETERS,
-        WLAN_INTERFACE_INFO_LIST,
+        dot11_BSS_type_infrastructure, wlan_connection_mode_profile,
+        wlan_connection_mode_temporary_profile, wlan_interface_state_connected, WlanCloseHandle,
+        WlanConnect, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanSaveTemporaryProfile,
+        WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+        WLAN_PROFILE_CONNECTION_MODE_SET_BY_CLIENT,
     };
 
     unsafe {
@@ -173,12 +180,19 @@ fn native_wlan_connect_profile(profile_name: &str) -> Result<bool, String> {
 
         let count = (*list_ptr).dwNumberOfItems as usize;
         let infos = std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count);
-        let wide_prof: Vec<u16> = profile_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide_prof = zeroize::Zeroizing::new(
+            temporary_xml
+                .unwrap_or(profile_name)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>(),
+        );
         let params = WLAN_CONNECTION_PARAMETERS {
-            wlanConnectionMode: wlan_connection_mode_profile,
+            wlanConnectionMode: if temporary_xml.is_some() {
+                wlan_connection_mode_temporary_profile
+            } else {
+                wlan_connection_mode_profile
+            },
             strProfile: wide_prof.as_ptr(),
             pDot11Ssid: ptr::null_mut(),
             pDesiredBssidList: ptr::null_mut(),
@@ -186,112 +200,62 @@ fn native_wlan_connect_profile(profile_name: &str) -> Result<bool, String> {
             dwFlags: 0,
         };
 
-        let mut ok = false;
-        for info in infos {
-            if WlanConnect(handle, &info.InterfaceGuid, &params, ptr::null()) == 0 {
-                ok = true;
-                break;
-            }
-        }
-
+        let accepted = infos
+            .iter()
+            .find(|info| WlanConnect(handle, &info.InterfaceGuid, &params, ptr::null()) == 0)
+            .map(|info| info.InterfaceGuid);
         WlanFreeMemory(list_ptr as _);
-        WlanCloseHandle(handle, ptr::null());
-        Ok(ok)
-    }
-}
 
-/// 内存直写 Windows WLAN 配置（`WlanSetProfile`，密码不落盘）。
-#[cfg(windows)]
-pub fn set_wlan_profile(
-    ssid: &str,
-    auth_type: &str,
-    cipher_type: &str,
-    passphrase: Option<&str>,
-) -> Result<(), String> {
-    use std::ptr;
-    use windows_sys::Win32::NetworkManagement::WiFi::{
-        WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanSetProfile,
-        WLAN_INTERFACE_INFO_LIST,
-    };
-
-    unsafe {
-        let mut negotiated: u32 = 0;
-        let mut handle = ptr::null_mut();
-        let rc = WlanOpenHandle(2, ptr::null(), &mut negotiated, &mut handle);
-        if rc != 0 {
-            return Err(format!("无法访问无线服务（错误码 {rc}）"));
-        }
-
-        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = ptr::null_mut();
-        let rc = WlanEnumInterfaces(handle, ptr::null(), &mut list_ptr);
-        if rc != 0 || list_ptr.is_null() {
+        let Some(guid) = accepted else {
             WlanCloseHandle(handle, ptr::null());
-            return Err("未检测到无线网卡".into());
-        }
-
-        let count = (*list_ptr).dwNumberOfItems as usize;
-        if count == 0 {
-            WlanFreeMemory(list_ptr as _);
-            WlanCloseHandle(handle, ptr::null());
-            return Err("未检测到无线网卡".into());
-        }
-        let infos = std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count);
-
-        let attempts: Vec<(&str, &str)> = if auth_type == "WPA3SAE" {
-            vec![("WPA3SAE", "AES"), ("WPA2PSK", "AES")]
-        } else {
-            vec![(auth_type, cipher_type)]
+            return Ok(false);
         };
 
-        let mut last_rc = 0u32;
-        let mut last_reason = 0u32;
-        let mut ok_any = false;
-
-        'outer: for (a, c) in attempts {
-            let xml = build_wlan_profile_xml(ssid, a, c, passphrase);
-            let wide: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
-            for info in infos {
-                let mut reason: u32 = 0;
-                let res = WlanSetProfile(
-                    handle,
-                    &info.InterfaceGuid,
-                    0,
-                    wide.as_ptr(),
-                    ptr::null(),
-                    1,
-                    ptr::null(),
-                    &mut reason,
-                );
-                if res == 0 {
-                    ok_any = true;
-                    break 'outer;
-                }
-                last_rc = res;
-                last_reason = reason;
+        // WlanConnect 返回成功只表示已受理。只检查刚才那张网卡，以免保存另一张卡的配置。
+        let polls = if temporary_xml.is_some() { 16 } else { 10 };
+        let mut result = Err(format!("连接 {target} 超时，请检查网络后重试"));
+        for _ in 0..polls {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let Some(attr) = super::adapter::current_connection(handle, &guid) else {
+                continue;
+            };
+            let ssid = attr.wlanAssociationAttributes.dot11Ssid;
+            let raw = &ssid.ucSSID[..(ssid.uSSIDLength as usize).min(ssid.ucSSID.len())];
+            if attr.isState != wlan_interface_state_connected
+                || !ssid_bytes.map_or_else(
+                    || super::decode_ssid(raw) == target,
+                    |expected| raw == expected,
+                )
+            {
+                continue;
             }
+            if temporary_xml.is_some() {
+                if attr.wlanConnectionMode != wlan_connection_mode_temporary_profile {
+                    continue;
+                }
+                let name: Vec<u16> = target.encode_utf16().chain([0]).collect();
+                let rc = WlanSaveTemporaryProfile(
+                    handle,
+                    &guid,
+                    name.as_ptr(),
+                    ptr::null(),
+                    WLAN_PROFILE_CONNECTION_MODE_SET_BY_CLIENT,
+                    0,
+                    ptr::null(),
+                );
+                if rc != 0 {
+                    result = Err(format!(
+                        "已连接 {target}，但 Windows 未保存新配置（错误码 {rc}），原有配置未覆盖"
+                    ));
+                    break;
+                }
+            }
+            result = Ok(true);
+            break;
         }
-
-        WlanFreeMemory(list_ptr as _);
         WlanCloseHandle(handle, ptr::null());
-
-        if ok_any {
-            Ok(())
-        } else {
-            Err(format!(
-                "写入 Wi-Fi 配置失败（错误码 {last_rc} / {last_reason}）"
-            ))
-        }
+        result
     }
-}
-
-#[cfg(not(windows))]
-pub fn set_wlan_profile(
-    _ssid: &str,
-    _auth_type: &str,
-    _cipher_type: &str,
-    _passphrase: Option<&str>,
-) -> Result<(), String> {
-    Err("仅支持 Windows".into())
 }
 
 /// 切换 Windows 已保存 Wi-Fi 的「自动连接」标记（保留原密码，内存更新）。
@@ -472,9 +436,10 @@ pub fn forget_wifi(ssid: &str, profile_name: Option<&str>) -> Result<String, Str
     }
 }
 
-/// 纯原生连接指定 SSID（支持传入陌生加密网络密码，内存写入配置后直接 `WlanConnect`）。
+/// 原生连接指定 SSID。手输的隐藏网络没有扫描字节，按 UTF-8 处理。
 pub fn connect_wifi_with_key(
     ssid: &str,
+    ssid_bytes: Option<&[u8]>,
     auth_type: &str,
     cipher_type: &str,
     passphrase: Option<&str>,
@@ -482,37 +447,40 @@ pub fn connect_wifi_with_key(
 ) -> Result<String, String> {
     let target = ssid.trim();
     if target.is_empty() {
-        return Ok("未指定目标 Wi-Fi，使用当前网络".into());
+        return Err("未指定目标 Wi-Fi".into());
     }
-    let snap = snapshot();
-    if snap.connected && snap.ssid == target && passphrase.map(str::is_empty).unwrap_or(true) {
+    let raw = ssid_bytes.unwrap_or(target.as_bytes());
+    if raw.len() > 32 {
+        return Err("Wi-Fi 名称不能超过 32 字节".into());
+    }
+    if ssid_bytes.is_some() && super::decode_ssid(raw) != target {
+        return Err("Wi-Fi 扫描结果已变化，请刷新列表".into());
+    }
+    if passphrase.is_none() && snapshot().is_connected_to(target) {
         return Ok(format!("已连接 {target}"));
     }
 
     #[cfg(windows)]
     {
-        let has_key = passphrase.is_some_and(|k| !k.is_empty());
-        if has_key {
-            set_wlan_profile(target, auth_type, cipher_type, passphrase)?;
-            if native_wlan_connect_profile(target)? {
-                return Ok(format!("已发起连接 {target}"));
+        if passphrase.is_none() {
+            let prof = profile_name.filter(|s| !s.is_empty()).unwrap_or(target);
+            if native_wlan_connect_profile(target, prof, None, ssid_bytes)? {
+                return Ok(format!("已连接 {target}"));
             }
-            return Err(format!("无法连接到 {target}"));
+            if auth_type != "open" {
+                return Err(format!("未能连接到 {target}"));
+            }
         }
 
-        let prof = profile_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(target);
-        if native_wlan_connect_profile(prof)? {
-            return Ok(format!("已发起连接 {target}"));
-        }
-
-        if auth_type.eq_ignore_ascii_case("open") {
-            set_wlan_profile(target, "open", "none", None)?;
-            if native_wlan_connect_profile(target)? {
-                return Ok(format!("已创建开放配置并连接 {target}"));
-            }
+        let connect = |auth, cipher| {
+            let xml =
+                zeroize::Zeroizing::new(build_wlan_profile_xml(raw, auth, cipher, passphrase));
+            native_wlan_connect_profile(target, target, Some(&xml), Some(raw))
+        };
+        if connect(auth_type, cipher_type)?
+            || (auth_type == "WPA3SAE" && connect("WPA2PSK", "AES")?)
+        {
+            return Ok(format!("已连接 {target}"));
         }
         Err(format!("未能连接到 {target}"))
     }
@@ -523,11 +491,22 @@ pub fn connect_wifi_with_key(
     }
 }
 
-/// 兼容旧签名：按 `open` / `saved` 模式连接指定 SSID。
-pub fn connect_wifi(ssid: &str, mode: &str) -> Result<String, String> {
+/// 按档案模式连接，优先使用扫描到的原始 SSID 和系统配置名称。
+pub fn connect_wifi(
+    ssid: &str,
+    mode: &str,
+    network: Option<&super::WifiNetwork>,
+) -> Result<String, String> {
     let auth = if mode == "open" { "open" } else { "WPA2PSK" };
     let cipher = if mode == "open" { "none" } else { "AES" };
-    connect_wifi_with_key(ssid, auth, cipher, None, None)
+    connect_wifi_with_key(
+        ssid,
+        network.map(|n| n.ssid_bytes.as_slice()),
+        auth,
+        cipher,
+        None,
+        network.map(|n| n.profile_name.as_str()),
+    )
 }
 
 #[cfg(test)]
@@ -536,21 +515,34 @@ mod tests {
 
     #[test]
     fn wlan_profile_xml_escapes_special_chars_and_chinese_ssid() {
-        let xml = build_wlan_profile_xml("咖啡馆 & WiFi", "WPA2PSK", "AES", Some("a<b&c>1234"));
+        let xml = build_wlan_profile_xml(
+            "咖啡馆 & WiFi".as_bytes(),
+            "WPA2PSK",
+            "AES",
+            Some("a<b&c>1234"),
+        );
         assert!(xml.contains("<name>咖啡馆 &amp; WiFi</name>"));
         assert!(xml.contains("<authentication>WPA2PSK</authentication>"));
         assert!(xml.contains("<encryption>AES</encryption>"));
         assert!(xml.contains("<keyMaterial>a&lt;b&amp;c&gt;1234</keyMaterial>"));
         assert!(xml.contains("<nonBroadcast>true</nonBroadcast>"));
 
-        let open_xml = build_wlan_profile_xml("FreeAirport", "open", "none", None);
+        let open_xml = build_wlan_profile_xml(b"FreeAirport", "open", "none", None);
         assert!(open_xml.contains("<authentication>open</authentication>"));
         assert!(!open_xml.contains("sharedKey"));
     }
 
     #[test]
+    fn profile_uses_original_gb18030_ssid_bytes() {
+        let ssid = [0xD0, 0xA3, 0xD4, 0xB0, 0xCD, 0xF8];
+        let xml = build_wlan_profile_xml(&ssid, "open", "none", None);
+        assert!(xml.contains("<name>校园网</name>"));
+        assert!(xml.contains("<hex>D0A3D4B0CDF8</hex>"));
+    }
+
+    #[test]
     fn profile_connection_mode_toggle() {
-        let xml = build_wlan_profile_xml("HomeWiFi", "WPA2PSK", "AES", Some("12345678"));
+        let xml = build_wlan_profile_xml(b"HomeWiFi", "WPA2PSK", "AES", Some("12345678"));
         assert!(xml.contains("<connectionMode>manual</connectionMode>"));
         let auto_xml = rewrite_profile_connection_mode(&xml, true);
         assert!(auto_xml.contains("<connectionMode>auto</connectionMode>"));

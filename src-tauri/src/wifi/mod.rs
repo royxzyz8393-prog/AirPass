@@ -2,7 +2,7 @@
 //! - `adapter`：无线网卡连接快照 + `GetAdaptersInfo` IPv4 / 默认网关读取
 //! - `scan`：硬件级 `WlanScan` 主动扫描 + GB18030 中文 SSID 解码
 //! - `profile`：`WlanSetProfile` / `WlanGetProfile` / `WlanConnect` / `WlanDisconnect` / `WlanDeleteProfile`
-//! - `events`：`WlanRegisterNotification` 系统事件实时监听（0 ms 唤醒，零轮询功耗）
+//! - `events`：`WlanRegisterNotification` 系统事件监听
 
 mod adapter;
 mod events;
@@ -13,11 +13,10 @@ pub use adapter::snapshot;
 pub use events::spawn_wlan_watcher;
 pub use profile::{
     build_wlan_profile_xml, connect_wifi, connect_wifi_with_key, disconnect_wifi, forget_wifi,
-    rewrite_profile_connection_mode, set_profile_auto_connect, set_wlan_profile,
+    rewrite_profile_connection_mode, set_profile_auto_connect,
 };
 pub use scan::{scan_networks, scan_networks_with_mode};
 
-#[cfg(windows)]
 use encoding_rs::GB18030;
 use serde::Serialize;
 
@@ -42,6 +41,7 @@ impl WifiSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub struct WifiNetwork {
     pub ssid: String,
+    pub ssid_bytes: Vec<u8>,
     pub signal: u32,
     pub secured: bool,
     pub connected: bool,
@@ -59,7 +59,6 @@ pub struct ScanResult {
     pub error: String,
 }
 
-#[cfg(windows)]
 pub(super) fn decode_ssid(raw: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(raw) {
         return s.trim().to_string();

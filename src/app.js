@@ -25,6 +25,8 @@
     scanBusy: false,
     currentPage: "overview",
     editingSsid: null,
+    profileRequest: 0,
+    dashboardRequest: 0,
     settingsInitialized: false,
     joinContext: null,
     joinBusy: false,
@@ -223,13 +225,16 @@
     try {
       const secured = ctx.isOther ? passphrase.length > 0 : true;
       const res = await invoke("connect_wifi_network", {
-        ssid,
-        secured,
-        hasProfile: false,
-        profileName: null,
-        authType: secured ? (ctx.auth_type || "WPA2PSK") : "open",
-        cipherType: secured ? (ctx.cipher_type || "AES") : "none",
-        passphrase: passphrase || null,
+        request: {
+          ssid,
+          ssidBytes: ctx.ssid_bytes,
+          secured,
+          hasProfile: false,
+          profileName: null,
+          authType: secured ? (ctx.auth_type || "WPA2PSK") : "open",
+          cipherType: secured ? (ctx.cipher_type || "AES") : "none",
+          passphrase: passphrase || null,
+        },
       });
 
       if (res.status === "wifi-bad-key") {
@@ -245,13 +250,7 @@
       joinDialog.close();
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
-      updateAuthFallback(res);
-      if (res.status === "need-credentials") {
-        $("in-ssid").value = ssid;
-        await loadProfileForSsid(ssid);
-        if (res.portal_url) $("in-portal").value = res.portal_url;
-        navigate("settings");
-      }
+      await handleAuthResult(res, ssid);
       await refreshDashboard();
       await rescanWifi(false);
     } catch (err) {
@@ -278,13 +277,32 @@
       : "输入认证密码";
   }
 
-  async function loadProfileForSsid(ssid) {
+  async function loadProfileForSsid(ssid, portalUrl) {
     if (!invoke) return;
-    state.editingSsid = ssid;
+    const request = ++state.profileRequest;
+    state.editingSsid = null;
+    $("btn-save").disabled = true;
+    fillProfileFields({});
+    if (!ssid) return;
     try {
       const prof = await invoke("get_profile", { ssid });
+      if (request !== state.profileRequest || ssid !== $("in-ssid").value.trim()) return;
       fillProfileFields(prof);
-    } catch (_) {}
+      if (portalUrl) $("in-portal").value = portalUrl;
+      state.editingSsid = ssid;
+      $("btn-save").disabled = false;
+    } catch (err) {
+      if (request === state.profileRequest) showToast(String(err), "bad");
+    }
+  }
+
+  async function handleAuthResult(res, ssid) {
+    updateAuthFallback(res, ssid);
+    if (res.status === "need-credentials" && ssid) {
+      $("in-ssid").value = ssid;
+      await loadProfileForSsid(ssid, res.portal_url);
+      if (state.editingSsid === ssid) navigate("settings");
+    }
   }
 
   function updateSsidDatalist() {
@@ -313,8 +331,8 @@
     "wifi-connect-failed",
   ]);
 
-  function updateAuthFallback(res) {
-    if (!res || res.ok) {
+  function updateAuthFallback(res, ssid) {
+    if (!ssid || res.ok) {
       state.authFallback = null;
       renderFallbackCard();
       return;
@@ -322,13 +340,13 @@
     if (FALLBACK_IGNORED_STATUSES.has(res.status)) {
       return;
     }
-    const portalUrl = res.portal_url || state.dashboard?.check?.portal_url || "";
     state.authFallback = {
+      ssid,
       status: res.status || "",
       label: res.label || "静默认证未通过",
       reason: res.reason || "当前网络可能需要验证码、滑块或人工操作，可一键打开认证页完成登录。",
       protocol: res.protocol || "",
-      portalUrl,
+      portalUrl: res.portal_url,
     };
     renderFallbackCard();
   }
@@ -337,7 +355,7 @@
     const card = $("portal-fallback-card");
     if (!card) return;
     const fb = state.authFallback;
-    if (!fb) {
+    if (!fb || fb.ssid !== state.dashboard?.wifi?.ssid) {
       card.hidden = true;
       return;
     }
@@ -357,7 +375,7 @@
   function renderDashboard(data) {
     state.dashboard = data;
     const { wifi, check, autostart, config, last_protocol } = data;
-    if (check.online && state.authFallback) {
+    if (check.online || !wifi.connected || state.authFallback?.ssid !== wifi.ssid) {
       state.authFallback = null;
     }
 
@@ -410,21 +428,21 @@
       state.settingsInitialized = true;
       const initialSsid = config.wifi_ssid || (wifi.connected ? wifi.ssid : "");
       $("in-ssid").value = initialSsid;
-      state.editingSsid = initialSsid;
-      fillProfileFields({
-        portal_url: config.portal_url,
-        username: config.username,
-        service_option: config.service_option,
-        connect_mode: config.wifi_connect_mode,
-        portal_auth_enabled: config.portal_auth_enabled,
-        has_password: config.has_password,
-        password_valid: config.password_valid,
-        custom_url: config.custom_url,
-        custom_user: config.custom_user,
-        custom_password: config.custom_password,
-      });
+      if (!config.wifi_ssid && config.saved_ssids?.includes(initialSsid)) {
+        loadProfileForSsid(initialSsid);
+      } else {
+        state.editingSsid = initialSsid;
+        $("btn-save").disabled = !initialSsid;
+        fillProfileFields({ ...config, connect_mode: config.wifi_connect_mode });
+      }
     }
 
+    const target = $("target-ssid");
+    const choices = (config.saved_ssids || []).map(s => new Option(s, s));
+    if (!config.wifi_ssid) choices.unshift(new Option(choices.length ? "选择目标网络" : "请先保存网络", ""));
+    target.replaceChildren(...choices);
+    target.value = config.wifi_ssid;
+    target.disabled = !config.saved_ssids?.length;
     $("toggle-auto").checked = Boolean(config.auto_enabled);
     $("toggle-autostart").checked = Boolean(autostart.enabled);
 
@@ -550,11 +568,17 @@
   // ---------- IPC ----------
   async function refreshDashboard() {
     if (!invoke) return;
+    const request = ++state.dashboardRequest;
     $("btn-header-refresh").classList.add("spinning");
     try {
-      renderDashboard(await invoke("get_dashboard"));
+      const data = await invoke("get_dashboard");
+      if (request !== state.dashboardRequest) return;
+      renderDashboard(data);
+      return data.check;
+    } catch (err) {
+      if (request === state.dashboardRequest) showToast(String(err), "bad");
     } finally {
-      $("btn-header-refresh").classList.remove("spinning");
+      if (request === state.dashboardRequest) $("btn-header-refresh").classList.remove("spinning");
     }
   }
 
@@ -594,13 +618,16 @@
     renderWifiList();
     try {
       const res = await invoke("connect_wifi_network", {
-        ssid: net.ssid,
-        secured: net.secured,
-        hasProfile: net.has_profile,
-        profileName: net.profile_name || null,
-        authType: net.auth_type || null,
-        cipherType: net.cipher_type || null,
-        passphrase: null,
+        request: {
+          ssid: net.ssid,
+          ssidBytes: net.ssid_bytes,
+          secured: net.secured,
+          hasProfile: net.has_profile,
+          profileName: net.profile_name,
+          authType: net.auth_type,
+          cipherType: net.cipher_type,
+          passphrase: null,
+        },
       });
       if (res.status === "need-wifi-password") {
         state.connectingSsid = "";
@@ -610,13 +637,7 @@
       }
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
-      updateAuthFallback(res);
-      if (res.status === "need-credentials") {
-        $("in-ssid").value = net.ssid;
-        await loadProfileForSsid(net.ssid);
-        if (res.portal_url) $("in-portal").value = res.portal_url;
-        navigate("settings");
-      }
+      await handleAuthResult(res, net.ssid);
       await refreshDashboard();
       await rescanWifi(false);
     } catch (e) {
@@ -672,8 +693,8 @@
   async function doHeroAction() {
     if (!invoke || state.busy) return;
     if (state.dashboard?.check?.online) {
-      await refreshDashboard();
-      showToast("网络正常", "good");
+      const check = await refreshDashboard();
+      if (check) showToast(check.online ? "网络正常" : $("ov-badge").textContent, check.severity);
       return;
     }
     await doConnect();
@@ -686,19 +707,12 @@
     btn.disabled = true;
     btn.textContent = "处理中…";
     try {
-      const res = await invoke("connect_and_login");
+      const ssid = state.dashboard?.wifi?.ssid || state.dashboard?.config?.wifi_ssid || "";
+      const res = await invoke("connect_and_login", { ssid });
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
-      updateAuthFallback(res);
-      if (res.status === "need-credentials") {
-        const curSsid = state.dashboard?.wifi?.ssid || "";
-        if (curSsid) {
-          $("in-ssid").value = curSsid;
-          await loadProfileForSsid(curSsid);
-        }
-        if (res.portal_url) $("in-portal").value = res.portal_url;
-        navigate("settings");
-      } else if (!res.ok && state.currentPage === "settings" && state.authFallback) {
+      await handleAuthResult(res, ssid);
+      if (!res.ok && res.status !== "need-credentials" && state.currentPage === "settings" && state.authFallback) {
         navigate("overview");
       }
       await refreshDashboard();
@@ -713,14 +727,15 @@
 
   async function doOpenPortalFallback(mode = "browser") {
     if (!invoke) return;
-    const explicitUrl =
-      state.authFallback?.portalUrl ||
-      state.dashboard?.check?.portal_url ||
-      $("in-portal")?.value?.trim() ||
-      null;
+    const ssid = state.dashboard?.wifi?.ssid;
+    const explicitUrl = (ssid && state.authFallback?.ssid === ssid && state.authFallback.portalUrl)
+      || state.dashboard?.check?.portal_url
+      || (ssid && state.editingSsid === ssid && $("in-portal").value.trim())
+      || null;
     try {
       const msg = await invoke("open_portal_fallback", {
         url: explicitUrl,
+        ssid,
         mode,
       });
       showToast(msg, "good");
@@ -768,6 +783,8 @@
     if (!invoke) return;
     const mode = document.querySelector('input[name="wifi_mode"]:checked')?.value || "open";
     const ssid = $("in-ssid").value.trim();
+    if (!ssid || state.editingSsid !== ssid) return;
+    const request = state.profileRequest;
     const payload = {
       wifi_ssid: ssid,
       wifi_connect_mode: mode,
@@ -788,10 +805,12 @@
     };
     try {
       await invoke("save_settings", { payload });
-      $("in-password").value = "";
-      showToast(ssid ? `已保存 ${ssid}` : "已保存", "good");
+      if (request === state.profileRequest && payload.password && $("in-password").value === payload.password) {
+        $("in-password").value = "";
+        $("in-password").placeholder = "已保存（留空不改）";
+      }
+      showToast(`已保存 ${ssid}`, "good");
       await refreshDashboard();
-      if (ssid) await loadProfileForSsid(ssid);
     } catch (e) {
       showToast(String(e), "bad");
     }
@@ -830,6 +849,11 @@
     }
   });
 
+  $("in-ssid").addEventListener("input", () => {
+    state.settingsInitialized = true;
+    state.profileRequest++;
+    $("btn-save").disabled = !state.editingSsid || $("in-ssid").value.trim() !== state.editingSsid;
+  });
   $("in-ssid").addEventListener("change", () => {
     const val = $("in-ssid").value.trim();
     if (val !== state.editingSsid) loadProfileForSsid(val);
@@ -838,8 +862,10 @@
   $("btn-probe-inline").addEventListener("click", async () => {
     if (!invoke) return;
     const ssid = $("in-ssid").value.trim();
+    const request = state.profileRequest;
     try {
       const res = await invoke("probe_portal_cmd", { ssid: ssid || null });
+      if (request !== state.profileRequest || ssid !== state.editingSsid) return;
       if (res.ok && res.url) $("in-portal").value = res.url;
       showToast(res.label, res.severity);
     } catch (e) {
@@ -852,6 +878,23 @@
     const isPwd = inp.type === "password";
     inp.type = isPwd ? "text" : "password";
     $("btn-toggle-pwd").textContent = isPwd ? "隐藏" : "显示";
+  });
+
+  $("target-ssid").addEventListener("change", async (e) => {
+    const target = e.target;
+    const ssid = target.value;
+    if (!invoke || !ssid) return;
+    target.disabled = true;
+    try {
+      await invoke("set_target_ssid", { ssid });
+      showToast(`后台目标已切换到 ${ssid}`, "good");
+      await refreshDashboard();
+    } catch (err) {
+      target.value = state.dashboard.config.wifi_ssid;
+      showToast(String(err), "warn");
+    } finally {
+      target.disabled = false;
+    }
   });
 
   $("toggle-auto").addEventListener("change", async (e) => {
@@ -902,7 +945,7 @@
     refreshDashboard();
     rescanWifi(true);
 
-    // 原生 WlanRegisterNotification 事件实时推送（防抖 250ms，0 轮询延迟）
+    // 原生 WlanRegisterNotification 事件实时推送（防抖 250ms）
     let eventTimer = null;
     tauri?.event?.listen?.("wifi-changed", () => {
       if (joinDialog?.open || diagDialog?.open) return;
@@ -913,7 +956,7 @@
       }, 250);
     });
 
-    // 低频兜底刷新（60s），平时完全由系统事件驱动
+    // 可见时每 60 秒刷新状态，概览页每 30 秒主动扫描。
     setInterval(() => {
       if (!document.hidden && !joinDialog?.open && !diagDialog?.open) refreshDashboard();
     }, 60000);

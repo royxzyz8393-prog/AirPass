@@ -13,14 +13,14 @@ fn collect_available(
     handle: windows_sys::Win32::Foundation::HANDLE,
     infos: &[windows_sys::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO],
     current_ssid: &str,
-) -> (BTreeMap<String, WifiNetwork>, String) {
+) -> (BTreeMap<Vec<u8>, WifiNetwork>, String) {
     use std::ptr;
     use windows_sys::Win32::NetworkManagement::WiFi::{
         WlanFreeMemory, WlanGetAvailableNetworkList, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
         WLAN_AVAILABLE_NETWORK_LIST,
     };
 
-    let mut best: BTreeMap<String, WifiNetwork> = BTreeMap::new();
+    let mut best: BTreeMap<Vec<u8>, WifiNetwork> = BTreeMap::new();
     let mut last_err = String::new();
 
     unsafe {
@@ -46,7 +46,8 @@ fn collect_available(
                 if len == 0 {
                     continue;
                 }
-                let ssid = decode_ssid(&item.dot11Ssid.ucSSID[..len]);
+                let ssid_bytes = &item.dot11Ssid.ucSSID[..len];
+                let ssid = decode_ssid(ssid_bytes);
                 if ssid.is_empty() {
                     continue;
                 }
@@ -87,7 +88,7 @@ fn collect_available(
                     }
                 );
 
-                if let Some(existing) = best.get_mut(&ssid) {
+                if let Some(existing) = best.get_mut(ssid_bytes) {
                     if has_profile && !existing.has_profile {
                         existing.has_profile = true;
                         existing.auto_connect = auto_connect;
@@ -104,9 +105,10 @@ fn collect_available(
                     }
                 } else {
                     best.insert(
-                        ssid.clone(),
+                        ssid_bytes.to_vec(),
                         WifiNetwork {
                             ssid,
+                            ssid_bytes: ssid_bytes.to_vec(),
                             signal,
                             secured,
                             connected,

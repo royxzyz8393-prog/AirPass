@@ -80,12 +80,41 @@ fn lookup_ip_and_gateway(iface_guid: &windows_sys::core::GUID) -> (String, Strin
 }
 
 #[cfg(windows)]
+pub(super) unsafe fn current_connection(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    guid: &windows_sys::core::GUID,
+) -> Option<windows_sys::Win32::NetworkManagement::WiFi::WLAN_CONNECTION_ATTRIBUTES> {
+    use std::ptr;
+    use windows_sys::Win32::NetworkManagement::WiFi::{
+        wlan_intf_opcode_current_connection, WlanFreeMemory, WlanQueryInterface,
+        WLAN_CONNECTION_ATTRIBUTES,
+    };
+
+    let mut size = 0;
+    let mut data = ptr::null_mut();
+    let rc = WlanQueryInterface(
+        handle,
+        guid,
+        wlan_intf_opcode_current_connection,
+        ptr::null(),
+        &mut size,
+        &mut data,
+        ptr::null_mut(),
+    );
+    if rc != 0 || data.is_null() {
+        return None;
+    }
+    let attr = *data.cast::<WLAN_CONNECTION_ATTRIBUTES>();
+    WlanFreeMemory(data);
+    Some(attr)
+}
+
+#[cfg(windows)]
 fn native_wlan_snapshot() -> Result<WifiSnapshot, String> {
     use std::ptr;
     use windows_sys::Win32::NetworkManagement::WiFi::{
-        wlan_interface_state_connected, wlan_intf_opcode_current_connection, WlanCloseHandle,
-        WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
-        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+        wlan_interface_state_connected, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
+        WlanOpenHandle, WLAN_INTERFACE_INFO_LIST,
     };
 
     unsafe {
@@ -134,27 +163,13 @@ fn native_wlan_snapshot() -> Result<WifiSnapshot, String> {
             }
 
             if info.isState == wlan_interface_state_connected {
-                let mut data_size: u32 = 0;
-                let mut data_ptr = ptr::null_mut();
-                let mut opcode_val = 0i32;
-                let qrc = WlanQueryInterface(
-                    handle,
-                    &info.InterfaceGuid,
-                    wlan_intf_opcode_current_connection,
-                    ptr::null(),
-                    &mut data_size,
-                    &mut data_ptr,
-                    &mut opcode_val,
-                );
-                if qrc == 0 && !data_ptr.is_null() {
-                    let attr = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+                if let Some(attr) = current_connection(handle, &info.InterfaceGuid) {
                     let ssid_len = (attr.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize)
                         .min(attr.wlanAssociationAttributes.dot11Ssid.ucSSID.len());
                     let ssid =
                         decode_ssid(&attr.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len]);
                     let signal = attr.wlanAssociationAttributes.wlanSignalQuality;
                     let guid = info.InterfaceGuid;
-                    WlanFreeMemory(data_ptr);
                     WlanFreeMemory(list_ptr as _);
                     WlanCloseHandle(handle, ptr::null());
                     let (ip_address, gateway) = lookup_ip_and_gateway(&guid);

@@ -271,12 +271,12 @@ pub fn start_daemon() -> Result<String, String> {
 /// 判断当前网络状态是否属于"正在使用别的 Wi-Fi 网络"（此时必须完全静默待机，不抢网也不重试）。
 pub fn is_on_other_wifi(target_ssid: &str, snap: &wifi::WifiSnapshot) -> bool {
     let target = target_ssid.trim();
-    !target.is_empty() && snap.connected && !snap.ssid.is_empty() && snap.ssid != target
+    !target.is_empty() && snap.connected && snap.ssid != target
 }
 
 /// 极速轻量原生后台守护循环（`AirPass.exe --daemon`）
 ///
-/// 采用 1.5 秒本地 WlanAPI 心跳监听（纯内存 RPC，<0.3ms、0 网络流量）：
+/// 监听 WLAN 事件并定时检查连接状态：
 /// - 切到其它 Wi-Fi 时：立刻进入 `standby`，不发任何网络探测、不抢连、不重试；
 /// - 刚连上目标校园网瞬间：零等待立即执行纯 HTTP 静默认证，抢在 Windows 弹出门户窗口之前打通外网；
 /// - 同一网络会话连续失败达到上限后自动暂停重试，避免死循环。
@@ -293,7 +293,7 @@ pub async fn run_daemon_loop() -> i32 {
     );
     config::save_heartbeat("starting", "正在初始化");
 
-    // 绑定 Win32 WlanRegisterNotification，Wi-Fi 切换时 0ms 唤醒，待机零轮询 CPU
+    // 绑定 Win32 WlanRegisterNotification，Wi-Fi 切换时提前唤醒。
     let wlan_notify = Arc::new(Notify::new());
     let watcher_notify = Arc::clone(&wlan_notify);
     wifi::spawn_wlan_watcher(move |kind| {
@@ -313,6 +313,7 @@ pub async fn run_daemon_loop() -> i32 {
     };
 
     let mut last_ssid = String::new();
+    let mut last_target = String::new();
     let mut consecutive_fails: u32 = 0;
     let mut next_probe_at = Instant::now();
     let mut last_heartbeat_at = Instant::now();
@@ -334,8 +335,8 @@ pub async fn run_daemon_loop() -> i32 {
             continue;
         }
 
-        if cfg.portal_auth_enabled && !cfg.is_configured() {
-            config::save_heartbeat("need-user", "尚未配置账号密码");
+        if !cfg.is_configured() {
+            config::save_heartbeat("need-user", "请设置后台目标网络及其认证信息");
             tokio::time::sleep(Duration::from_secs(15)).await;
             continue;
         }
@@ -349,8 +350,9 @@ pub async fn run_daemon_loop() -> i32 {
         };
 
         // 检测到 Wi-Fi 切换（例如刚从别的网络切回校园网）：重置失败计数并立即触发检测！
-        let ssid_changed = current_ssid != last_ssid;
+        let ssid_changed = current_ssid != last_ssid || cfg.wifi_ssid != last_target;
         if ssid_changed {
+            last_target.clone_from(&cfg.wifi_ssid);
             last_ssid = current_ssid.clone();
             consecutive_fails = 0;
             backoff = cfg.interval_offline;
@@ -371,7 +373,7 @@ pub async fn run_daemon_loop() -> i32 {
         }
 
         // 规则 2：未连接 Wi-Fi 且设置了目标网络 → 仅当目标网络在附近时才尝试连接
-        if !cfg.wifi_ssid.is_empty() && !snap.connected {
+        if !snap.is_connected_to(&cfg.wifi_ssid) {
             if Instant::now() < next_probe_at {
                 wait_or_event(
                     next_probe_at
@@ -382,8 +384,7 @@ pub async fn run_daemon_loop() -> i32 {
                 continue;
             }
             let scan = wifi::scan_networks();
-            let visible = scan.networks.iter().any(|n| n.ssid == cfg.wifi_ssid);
-            if !visible {
+            let Some(network) = scan.networks.iter().find(|n| n.ssid == cfg.wifi_ssid) else {
                 config::save_heartbeat(
                     "standby",
                     &format!("附近未发现 {}，已暂停重试", cfg.wifi_ssid),
@@ -392,12 +393,8 @@ pub async fn run_daemon_loop() -> i32 {
                 next_probe_at = Instant::now() + Duration::from_secs(20);
                 wait_or_event(Duration::from_secs(20)).await;
                 continue;
-            }
-            if consecutive_fails < MAX_CONSECUTIVE_FAILS {
-                config::save_heartbeat("wifi", &format!("发现 {}，正在静默连接", cfg.wifi_ssid));
-                let _ = wifi::connect_wifi(&cfg.wifi_ssid, &cfg.wifi_connect_mode);
-                wait_or_event(Duration::from_millis(2000)).await;
-            } else {
+            };
+            if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
                 config::save_heartbeat(
                     "paused",
                     "多次连接未成功，已暂停重试（切换网络后自动恢复）",
@@ -406,6 +403,16 @@ pub async fn run_daemon_loop() -> i32 {
                 wait_or_event(Duration::from_secs(30)).await;
                 continue;
             }
+            config::save_heartbeat("wifi", &format!("发现 {}，正在静默连接", cfg.wifi_ssid));
+            let result = wifi::connect_wifi(&cfg.wifi_ssid, &cfg.wifi_connect_mode, Some(network));
+            next_probe_at = Instant::now() + Duration::from_secs(backoff);
+            if let Err(err) = result {
+                consecutive_fails += 1;
+                config::save_heartbeat("cooldown", &err);
+                backoff = (backoff * 2).min(cfg.interval_max);
+            }
+            // 即使连接请求成功，也要用下一轮新快照确认目标网络后才能认证。
+            continue;
         }
 
         // 同一网络会话失败达到上限：不再无休止重试，等网络切换或配置更新再试
@@ -503,5 +510,11 @@ mod tests {
         assert!(is_on_other_wifi("Campus-5G", &snap));
         assert!(!is_on_other_wifi("iPhone", &snap));
         assert!(!is_on_other_wifi("", &snap));
+        let unknown = wifi::WifiSnapshot {
+            ssid: String::new(),
+            ..snap
+        };
+        assert!(is_on_other_wifi("Campus-5G", &unknown));
+        assert!(!unknown.is_connected_to(""));
     }
 }
