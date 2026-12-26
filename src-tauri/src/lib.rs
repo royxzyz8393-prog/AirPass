@@ -758,16 +758,9 @@ async fn open_external(target: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn window_action(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-    action: String,
-) -> Result<(), String> {
+fn window_action(window: tauri::WebviewWindow, action: String) -> Result<(), String> {
     match action.as_str() {
-        "close" | "exit" => {
-            app.exit(0);
-            Ok(())
-        }
+        "close" => window.close().map_err(|e| e.to_string()),
         "minimize" => window.minimize().map_err(|e| e.to_string()),
         "toggle-maximize" => {
             if window.is_maximized().unwrap_or(false) {
@@ -782,6 +775,16 @@ fn window_action(
 
 pub fn run_gui() {
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    if let Err(err) = window.hide() {
+                        eprintln!("隐藏主窗口失败：{err}");
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "显示 AirPass", true, None::<&str>)?;
             let disc_i = MenuItem::with_id(app, "disconnect", "断开 Wi-Fi", true, None::<&str>)?;
