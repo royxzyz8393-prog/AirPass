@@ -92,7 +92,7 @@
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "q") {
       e.preventDefault();
-      doWindowAction("exit");
+      doWindowAction("close");
     }
   });
 
