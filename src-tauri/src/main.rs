@@ -4,6 +4,13 @@
 
 use airpass_lib::{auth, autostart, checker, config};
 
+fn load_cli_config() -> config::Config {
+    config::Config::load().unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(2)
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -26,7 +33,7 @@ fn main() {
             .enable_all()
             .build()
             .expect("初始化 Tokio 运行时失败");
-        let cfg = config::Config::load().unwrap_or_default();
+        let cfg = load_cli_config();
         let res = rt.block_on(checker::check_online(&cfg, Some(5)));
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         std::process::exit(if res.online { 0 } else { 1 });
@@ -37,7 +44,7 @@ fn main() {
             .enable_all()
             .build()
             .expect("初始化 Tokio 运行时失败");
-        let cfg = config::Config::load().unwrap_or_default();
+        let cfg = load_cli_config();
         let res = rt.block_on(auth::run_login(&cfg, &|text, _| println!("{text}")));
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         std::process::exit(if res.ok { 0 } else { 1 });

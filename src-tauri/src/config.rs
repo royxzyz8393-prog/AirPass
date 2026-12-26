@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_VERSION: &str = "4.1.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 pub const DEFAULT_USER_AGENT: &str =
@@ -376,10 +376,11 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let text = fs::read_to_string(path).map_err(|e| format!("读取配置失败：{e}"))?;
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("读取配置失败：{e}")),
+        };
         let mut cfg: Config =
             serde_json::from_str(&text).map_err(|e| format!("配置文件不是合法 JSON：{e}"))?;
         cfg.normalize();
@@ -411,9 +412,14 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
         }
-        if path.exists() {
-            let bak = path.with_extension("json.bak");
-            let _ = fs::copy(path, bak);
+        if path
+            .try_exists()
+            .map_err(|e| format!("检查配置失败：{e}"))?
+        {
+            // 配置可能在打开设置后被其他进程改坏，不要用损坏的文件覆盖备份。
+            Self::load_from(path)?;
+            fs::copy(path, path.with_extension("json.bak"))
+                .map_err(|e| format!("备份配置失败：{e}"))?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
         let tmp = path.with_extension("json.tmp");
@@ -423,25 +429,25 @@ impl Config {
     }
 
     pub fn is_configured(&self) -> bool {
-        (!self.username.is_empty() && !self.password_enc.is_empty())
-            || self.profiles.values().any(|p| p.is_configured())
+        self.profile_for(&self.wifi_ssid)
+            .is_some_and(|p| !p.portal_auth_enabled || p.is_configured())
     }
 
-    /// 严格按 SSID 获取该网络专属档案；仅在未绑定特定目标或 SSID 一致时回退至顶层兼容字段，
-    /// 绝不将某 Wi-Fi 的凭据泄露给其它 Wi-Fi（如酒店、咖啡厅公共热点）。
+    /// 旧配置中的顶层凭据只属于明确绑定的 SSID。
     pub fn profile_for(&self, ssid: &str) -> Option<NetworkProfile> {
         let key = ssid.trim();
-        if !key.is_empty() {
-            if let Some(p) = self.profiles.get(key) {
-                return Some(p.clone());
-            }
+        if key.is_empty() {
+            return None;
         }
-        let legacy_matches = key.is_empty() || self.wifi_ssid.is_empty() || key == self.wifi_ssid;
-        if legacy_matches
+        if let Some(p) = self.profiles.get(key) {
+            return Some(p.clone());
+        }
+        if key == self.wifi_ssid
             && (!self.username.is_empty()
                 || !self.password_enc.is_empty()
                 || !self.portal_url.is_empty()
-                || self.custom.enabled)
+                || self.custom.enabled
+                || !self.portal_auth_enabled)
         {
             return Some(NetworkProfile {
                 portal_url: self.portal_url.clone(),
@@ -455,6 +461,28 @@ impl Config {
             });
         }
         None
+    }
+
+    pub fn select_target(&mut self, ssid: &str) -> Result<(), String> {
+        let profile = self.profile_for(ssid).ok_or("请先保存该网络的设置。")?;
+        if self.auto_enabled && profile.portal_auth_enabled && !profile.is_configured() {
+            return Err("请先为后台目标配置账号与密码。".into());
+        }
+        // 切换目标前保留仅有顶层字段的旧版档案。
+        if let Some(previous) = self.profile_for(&self.wifi_ssid) {
+            self.profiles
+                .entry(self.wifi_ssid.clone())
+                .or_insert(previous);
+        }
+        self.wifi_ssid = ssid.into();
+        self.wifi_connect_mode = profile.connect_mode;
+        self.portal_auth_enabled = profile.portal_auth_enabled;
+        self.portal_url = profile.portal_url;
+        self.username = profile.username;
+        self.password_enc = profile.password_enc;
+        self.service_option = profile.service_option;
+        self.custom = profile.custom;
+        Ok(())
     }
 
     pub fn upsert_profile(&mut self, ssid: &str, mut profile: NetworkProfile) {
@@ -475,7 +503,7 @@ impl Config {
         let mut list: Vec<String> = self.profiles.keys().cloned().collect();
         if !self.wifi_ssid.is_empty()
             && !list.iter().any(|s| s == &self.wifi_ssid)
-            && (!self.username.is_empty() || !self.portal_url.is_empty())
+            && self.profile_for(&self.wifi_ssid).is_some()
         {
             list.push(self.wifi_ssid.clone());
         }
@@ -669,6 +697,73 @@ mod tests {
                 .unwrap();
         assert!(!cfg.tls_insecure_for("https://example.com"));
         assert!(cfg.tls_insecure_for("https://10.0.0.1/login"));
+    }
+
+    #[test]
+    fn switching_target_preserves_legacy_profile_and_rejects_unknown_networks() {
+        let mut cfg = Config {
+            wifi_ssid: "Classroom".into(),
+            username: "student".into(),
+            password_enc: "stored".into(),
+            ..Default::default()
+        };
+        cfg.upsert_profile(
+            "Library",
+            NetworkProfile {
+                username: "reader".into(),
+                password_enc: "other".into(),
+                connect_mode: "saved".into(),
+                ..Default::default()
+            },
+        );
+        cfg.select_target("Library").unwrap();
+        assert_eq!(cfg.wifi_ssid, "Library");
+        assert_eq!(cfg.username, "reader");
+        assert_eq!(cfg.password_enc, "other");
+        assert_eq!(cfg.wifi_connect_mode, "saved");
+        assert!(cfg.select_target("Cafe").is_err());
+        assert_eq!(cfg.wifi_ssid, "Library");
+        cfg.select_target("Classroom").unwrap();
+        assert_eq!(cfg.username, "student");
+        assert_eq!(cfg.password_enc, "stored");
+        cfg.auto_enabled = true;
+        cfg.upsert_profile("Guest", NetworkProfile::default());
+        assert!(cfg.select_target("Guest").is_err());
+        assert_eq!(cfg.wifi_ssid, "Classroom");
+        cfg.upsert_profile(
+            "Guest",
+            NetworkProfile {
+                portal_auth_enabled: false,
+                ..Default::default()
+            },
+        );
+        cfg.select_target("Guest").unwrap();
+        assert!(cfg.is_configured());
+        assert!(cfg.username.is_empty());
+    }
+
+    #[test]
+    fn corrupt_config_cannot_replace_a_valid_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "airpass-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let backup = path.with_extension("json.bak");
+        let cfg = Config::load_from(&path).unwrap();
+        cfg.save_to(&path).unwrap();
+        cfg.save_to(&path).unwrap();
+        let original = fs::read(&backup).unwrap();
+        fs::write(&path, b"{").unwrap();
+        assert!(Config::load_from(&path).is_err());
+        assert!(cfg.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(backup).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
