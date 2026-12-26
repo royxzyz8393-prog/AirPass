@@ -137,42 +137,183 @@ pub(crate) fn resolve_http_redirect(raw: &str, base_url: &str) -> Option<String>
     }
 }
 
-/// 从 HTTP 200 HTML 响应体中提取 `<meta http-equiv="refresh">` 或常见 JS 跳转目标，
-/// 返回 `("meta-refresh" | "js-redirect", resolved_url)`。
+fn parse_meta_refresh_delay(content: &str) -> Option<f64> {
+    let trimmed = content.trim_start();
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    let delay = trimmed[..end].parse::<f64>().ok()?;
+    let rest = trimmed[end..].trim_start();
+    if rest.is_empty() || rest.starts_with(';') {
+        (delay.is_finite() && delay >= 0.0).then_some(delay)
+    } else {
+        None
+    }
+}
+
+fn parse_html_attrs(raw: &str) -> std::collections::HashMap<String, String> {
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let attr_re = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#).unwrap()
+    });
+    let mut map = std::collections::HashMap::new();
+    for cap in attr_re.captures_iter(raw) {
+        let key = cap[1].to_ascii_lowercase();
+        let val = cap
+            .get(2)
+            .or_else(|| cap.get(3))
+            .or_else(|| cap.get(4))
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default();
+        map.insert(key, val);
+    }
+    map
+}
+
+/// 判断 HTML 中是否已经包含可识别的登录表单（`<form>` 内含密码输入框）。
+pub(crate) fn has_login_form(html: &str) -> bool {
+    static FORM_RE: OnceLock<Regex> = OnceLock::new();
+    static INPUT_RE: OnceLock<Regex> = OnceLock::new();
+
+    let form_re = FORM_RE.get_or_init(|| Regex::new(r"(?is)<form\b[^>]*>(.*?)</form>").unwrap());
+    let input_re = INPUT_RE.get_or_init(|| Regex::new(r"(?is)<input\b([^>]*)>").unwrap());
+
+    for form in form_re.captures_iter(html) {
+        for inp in input_re.captures_iter(&form[1]) {
+            let attrs = parse_html_attrs(&inp[1]);
+            if attrs
+                .get("type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 提取 `<script>` 中顶层语句代码，移除注释、模板字面量内容与 `{ ... }` 代码块体（避免匹配回调函数与事件处理器）。
+fn strip_js_comments_and_blocks(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut chars = script.chars().peekable();
+    let mut brace_depth: usize = 0;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut in_string: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                if brace_depth == 0 {
+                    out.push('\n');
+                }
+            }
+            continue;
+        }
+        if in_block_comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block_comment = false;
+                if brace_depth == 0 {
+                    out.push(' ');
+                }
+            }
+            continue;
+        }
+        if let Some(quote) = in_string {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    if brace_depth == 0 && quote != '`' {
+                        out.push(ch);
+                        out.push(escaped);
+                    }
+                }
+                continue;
+            }
+            if ch == quote {
+                in_string = None;
+            }
+            if brace_depth == 0 && (quote != '`' || ch == quote) {
+                out.push(ch);
+            } else if brace_depth == 0 && ch == '\n' {
+                out.push(' ');
+            }
+            continue;
+        }
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                in_line_comment = true;
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                in_block_comment = true;
+            }
+            '\'' | '"' | '`' => {
+                in_string = Some(ch);
+                if brace_depth == 0 {
+                    out.push(ch);
+                }
+            }
+            '{' => {
+                brace_depth += 1;
+                if brace_depth == 1 {
+                    out.push(';');
+                }
+            }
+            '}' => {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        out.push(';');
+                    }
+                }
+            }
+            _ if brace_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 从 HTTP 200 HTML 响应体中提取 `<meta http-equiv="refresh">`（仅限 5 秒内立即跳转）
+/// 或 `<script>` 顶层立即执行的 JS 跳转目标，返回 `("meta-refresh" | "js-redirect", resolved_url)`。
 pub fn extract_html_redirect(html: &str, base_url: &str) -> Option<(&'static str, String)> {
+    const MAX_META_REFRESH_SECS: f64 = 5.0;
     static META_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static META_ATTR_RE: OnceLock<Regex> = OnceLock::new();
     static META_URL_RE: OnceLock<Regex> = OnceLock::new();
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
     static JS_ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
     static JS_CALL_RE: OnceLock<Regex> = OnceLock::new();
 
     let meta_tag_re = META_TAG_RE.get_or_init(|| Regex::new(r"(?is)<meta\b([^>]+)>").unwrap());
-    let meta_attr_re = META_ATTR_RE.get_or_init(|| {
-        Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#).unwrap()
-    });
     let meta_url_re = META_URL_RE.get_or_init(|| {
         Regex::new(r#"(?i)\burl\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))"#).unwrap()
     });
 
     for cap in meta_tag_re.captures_iter(html) {
-        let mut is_refresh = false;
-        let mut content = String::new();
-        for attr in meta_attr_re.captures_iter(&cap[1]) {
-            let key = attr[1].to_ascii_lowercase();
-            let val = attr
-                .get(2)
-                .or_else(|| attr.get(3))
-                .or_else(|| attr.get(4))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            if key == "http-equiv" && val.trim().eq_ignore_ascii_case("refresh") {
-                is_refresh = true;
-            } else if key == "content" {
-                content = val.to_string();
-            }
+        let attrs = parse_html_attrs(&cap[1]);
+        let is_refresh = attrs
+            .get("http-equiv")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"));
+        let Some(content) = attrs.get("content") else {
+            continue;
+        };
+        if !is_refresh || content.is_empty() {
+            continue;
         }
-        if is_refresh && !content.is_empty() {
-            if let Some(ucap) = meta_url_re.captures(&content) {
+        let Some(delay) = parse_meta_refresh_delay(content) else {
+            continue;
+        };
+        if delay > MAX_META_REFRESH_SECS {
+            continue;
+        }
+        if let Some((_, tail)) = content.split_once(';') {
+            if let Some(ucap) = meta_url_re.captures(tail) {
                 let raw = ucap
                     .get(1)
                     .or_else(|| ucap.get(2))
@@ -186,37 +327,52 @@ pub fn extract_html_redirect(html: &str, base_url: &str) -> Option<(&'static str
         }
     }
 
+    let script_re =
+        SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script>").unwrap());
     let js_assign_re = JS_ASSIGN_RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)(?:^|[^\w$.])(?:(?:window|top|self|parent|document)\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*(?:"([^"<>]+)"|'([^'<>]+)')"#,
+            r#"(?im)(?:^|[;\n])[ \t]*(?:(?:window|top|self|parent|document)\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*(?:"([^"<>]+)"|'([^'<>]+)')"#,
         )
         .unwrap()
     });
-    for cap in js_assign_re.captures_iter(html) {
-        let raw = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        if let Some(resolved) = resolve_http_redirect(raw, base_url) {
-            return Some(("js-redirect", resolved));
-        }
-    }
-
     let js_call_re = JS_CALL_RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)(?:^|[^\w$.])(?:(?:window|top|self|parent|document)\s*\.\s*)?location\s*\.\s*(?:replace|assign)\s*\(\s*(?:"([^"<>]+)"|'([^'<>]+)')\s*\)"#,
+            r#"(?im)(?:^|[;\n])[ \t]*(?:(?:window|top|self|parent|document)\s*\.\s*)?location\s*\.\s*(?:replace|assign)\s*\(\s*(?:"([^"<>]+)"|'([^'<>]+)')\s*\)"#,
         )
         .unwrap()
     });
-    for cap in js_call_re.captures_iter(html) {
-        let raw = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        if let Some(resolved) = resolve_http_redirect(raw, base_url) {
-            return Some(("js-redirect", resolved));
+
+    for cap in script_re.captures_iter(html) {
+        let attrs = parse_html_attrs(&cap[1]);
+        if attrs.contains_key("src") {
+            continue;
+        }
+        if let Some(typ) = attrs.get("type") {
+            let t = typ.trim().to_ascii_lowercase();
+            if !t.is_empty() && !t.contains("javascript") && !t.contains("ecmascript") {
+                continue;
+            }
+        }
+        let top_level = strip_js_comments_and_blocks(&cap[2]);
+        for cap in js_assign_re.captures_iter(&top_level) {
+            let raw = cap
+                .get(1)
+                .or_else(|| cap.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            if let Some(resolved) = resolve_http_redirect(raw, base_url) {
+                return Some(("js-redirect", resolved));
+            }
+        }
+        for cap in js_call_re.captures_iter(&top_level) {
+            let raw = cap
+                .get(1)
+                .or_else(|| cap.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            if let Some(resolved) = resolve_http_redirect(raw, base_url) {
+                return Some(("js-redirect", resolved));
+            }
         }
     }
 
@@ -302,9 +458,16 @@ pub(crate) async fn probe_one(
             ProbeOutcome::Online
         } else if status == 200 && !body.is_empty() {
             let lower = body.to_lowercase();
-            if let Some((source, url)) = extract_html_redirect(&body, &final_url) {
-                ProbeOutcome::Hijack(source, url)
-            } else if ctype.contains("text/html")
+            if !has_login_form(&body) {
+                if let Some((source, url)) = extract_html_redirect(&body, &final_url) {
+                    return Ok(ProbeResponse {
+                        status,
+                        location,
+                        outcome: ProbeOutcome::Hijack(source, url),
+                    });
+                }
+            }
+            if ctype.contains("text/html")
                 || ["<html", "<form", "<!doctype", "<script", "<meta"]
                     .iter()
                     .any(|tag| lower.contains(tag))
@@ -466,5 +629,70 @@ mod tests {
 
         let html2 = r#"<script>if (location.href == "http://10.0.0.1/a") {}</script>"#;
         assert!(extract_html_redirect_url(html2, "http://10.0.0.1/probe").is_none());
+    }
+
+    #[test]
+    fn ignores_delayed_meta_refresh_and_keeps_immediate_refresh() {
+        let delayed =
+            r#"<html><head><meta http-equiv="refresh" content="900; url=/portal"></head></html>"#;
+        assert!(extract_html_redirect(delayed, "http://127.0.0.1/portal").is_none());
+
+        let six_secs = r#"<meta http-equiv="refresh" content="6; url=/next">"#;
+        assert!(extract_html_redirect(six_secs, "http://127.0.0.1/portal").is_none());
+
+        let invalid = r#"<meta http-equiv="refresh" content="soon; url=/next">"#;
+        assert!(extract_html_redirect(invalid, "http://127.0.0.1/portal").is_none());
+
+        let five_secs = r#"<meta http-equiv="refresh" content="5; url=/next">"#;
+        assert_eq!(
+            extract_html_redirect(five_secs, "http://127.0.0.1/portal"),
+            Some(("meta-refresh", "http://127.0.0.1/next".into()))
+        );
+    }
+
+    #[test]
+    fn ignores_js_redirects_in_callbacks_handlers_comments_and_strings() {
+        let cases = [
+            r#"<script>function onSuccess() { window.location.href = "/welcome"; }</script>"#,
+            r#"<script>const onSuccess = () => location.href = "/welcome";</script>"#,
+            r#"<script>setTimeout(function() { location.replace("/welcome"); }, 1000);</script>"#,
+            r#"<script>window.onload = function() { location.assign("/welcome"); };</script>"#,
+            r#"<button onclick="location.href='/help'">Help</button>"#,
+            r#"<script>// location.href = "/welcome";</script>"#,
+            r#"<script>/* location.href = "/welcome"; */</script>"#,
+            r#"<script>var tip = "location.href='/welcome'";</script>"#,
+            r#"<script type="application/json">location.href = "/welcome";</script>"#,
+            r#"<script src="/app.js">location.href = "/welcome";</script>"#,
+        ];
+        for html in cases {
+            assert!(
+                extract_html_redirect(html, "http://127.0.0.1/portal").is_none(),
+                "should ignore non-immediate redirect: {html}"
+            );
+        }
+
+        let mixed = r#"<script>function onSuccess(){location.href='/welcome';}
+// location.href='/fake';
+location.href='/real';</script>"#;
+        assert_eq!(
+            extract_html_redirect(mixed, "http://127.0.0.1/portal"),
+            Some(("js-redirect", "http://127.0.0.1/real".into()))
+        );
+    }
+
+    #[test]
+    fn detects_login_form_with_password_input() {
+        assert!(has_login_form(
+            r#"<form action="/login" method="post"><input name="user" type="text"><input name="pass" type="password"></form>"#
+        ));
+        assert!(has_login_form(
+            r#"<form><input type=PASSWORD name="p"></form>"#
+        ));
+        assert!(!has_login_form(
+            r#"<script>location.href='/real';</script>"#
+        ));
+        assert!(!has_login_form(
+            r#"<form><input type="text" name="q"></form>"#
+        ));
     }
 }

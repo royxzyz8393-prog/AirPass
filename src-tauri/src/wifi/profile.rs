@@ -3,6 +3,18 @@
 use super::adapter::snapshot;
 use super::xml_escape;
 
+const PROFILE_NOT_SAVED_MARKER: &str = "但 Windows 未保存新配置";
+
+#[cfg(windows)]
+fn format_profile_not_saved_error(target: &str, rc: u32) -> String {
+    format!("已连接 {target}，{PROFILE_NOT_SAVED_MARKER}（错误码 {rc}），原有配置未覆盖")
+}
+
+/// 判断连接错误是否属于“已关联目标 Wi-Fi，但 Windows 拒绝保存临时配置（不覆盖已有档案）”。
+pub fn is_connected_profile_not_saved(err: &str) -> bool {
+    err.starts_with("已连接 ") && err.contains(PROFILE_NOT_SAVED_MARKER)
+}
+
 /// 构造 Windows WLANProfile v1 XML（支持 Open / WPAPSK / WPA2PSK / WPA3SAE，自动适配中文 SSID 十六进制编码）。
 pub fn build_wlan_profile_xml(
     ssid: &[u8],
@@ -244,9 +256,7 @@ fn native_wlan_connect_profile(
                     ptr::null(),
                 );
                 if rc != 0 {
-                    result = Err(format!(
-                        "已连接 {target}，但 Windows 未保存新配置（错误码 {rc}），原有配置未覆盖"
-                    ));
+                    result = Err(format_profile_not_saved_error(target, rc));
                     break;
                 }
             }
@@ -548,5 +558,16 @@ mod tests {
         assert!(auto_xml.contains("<connectionMode>auto</connectionMode>"));
         let manual_xml = rewrite_profile_connection_mode(&auto_xml, false);
         assert!(manual_xml.contains("<connectionMode>manual</connectionMode>"));
+    }
+
+    #[test]
+    fn recognizes_connected_profile_not_saved_error() {
+        assert!(is_connected_profile_not_saved(
+            "已连接 Campus，但 Windows 未保存新配置（错误码 183），原有配置未覆盖"
+        ));
+        assert!(!is_connected_profile_not_saved(
+            "连接 Campus 超时，请检查网络后重试"
+        ));
+        assert!(!is_connected_profile_not_saved("未检测到无线网卡"));
     }
 }

@@ -68,13 +68,20 @@ pub(crate) struct PortalHop<'a> {
     pub redirect: Option<(&'static str, &'a str)>,
 }
 
+/// 判断门户读取错误是否属于需要人工处理的 HTTP 认证状态码（401 / 511）。
+pub(crate) fn is_auth_http_status_error(reason: &str) -> bool {
+    reason.starts_with("认证页返回 HTTP 401") || reason.starts_with("认证页返回 HTTP 511")
+}
+
 /// 只跟随页面读取的跳转。每一跳按实际目标重新应用 TLS 策略，不自动重发登录请求。
 pub(crate) async fn fetch_portal(
     cfg: &crate::config::Config,
     start: &str,
     mut on_hop: impl FnMut(PortalHop<'_>),
 ) -> Result<PortalPage, String> {
-    use crate::checker::{build_http_client, extract_html_redirect, resolve_http_redirect};
+    use crate::checker::{
+        build_http_client, extract_html_redirect, has_login_form, resolve_http_redirect,
+    };
     use reqwest::header::{CONTENT_TYPE, LOCATION};
 
     let mut url = start.to_owned();
@@ -99,7 +106,7 @@ pub(crate) async fn fetch_portal(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| resolve_http_redirect(v, &url))
                 .map(|next| ("http-3xx", next))
-        } else if status.is_success() {
+        } else if status.is_success() && !has_login_form(&html) {
             extract_html_redirect(&html, &url)
         } else {
             None
@@ -222,6 +229,72 @@ mod tests {
         assert_eq!(extract_title(&page.html), "Campus");
         let loop_result = fetch_portal(&cfg, &format!("{origin}/loop"), |_| {}).await;
         assert!(matches!(loop_result, Err(e) if e.contains("循环跳转")));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_form_beats_callback_button_and_delayed_refresh_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (path, response) in [
+                (
+                    "/callback",
+                    "200 OK\r\nContent-Type: text/html\r\n\r\n<title>Login</title><form action='/login'><input name='u'><input type='password' name='p'></form><script>function onOk(){location.href='/welcome';}</script>",
+                ),
+                (
+                    "/click",
+                    "200 OK\r\nContent-Type: text/html\r\n\r\n<title>Login</title><form action='/login'><input name='u'><input type='password' name='p'></form><button onclick=\"location.href='/help'\">Help</button>",
+                ),
+                (
+                    "/delayed",
+                    "200 OK\r\nContent-Type: text/html\r\n\r\n<meta http-equiv='refresh' content='900; url=/delayed'><title>Login</title><form action='/login'><input name='u'><input type='password' name='p'></form>",
+                ),
+                (
+                    "/js-only",
+                    "200 OK\r\nContent-Type: text/html\r\n\r\n<script>location.href='/real';</script>",
+                ),
+                (
+                    "/real",
+                    "200 OK\r\nContent-Type: text/html\r\n\r\n<title>Real</title><form action='/login'><input name='u'><input type='password' name='p'></form>",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 {response}").unwrap();
+            }
+        });
+        let cfg = Config::default();
+        for path in ["/callback", "/click", "/delayed"] {
+            let page = fetch_portal(&cfg, &format!("{origin}{path}"), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(page.url, format!("{origin}{path}"));
+            assert_eq!(extract_title(&page.html), "Login");
+        }
+        let js_page = fetch_portal(&cfg, &format!("{origin}/js-only"), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(js_page.url, format!("{origin}/real"));
+        assert_eq!(extract_title(&js_page.html), "Real");
+        assert!(is_auth_http_status_error(
+            "认证页返回 HTTP 401 Unauthorized"
+        ));
+        assert!(is_auth_http_status_error(
+            "认证页返回 HTTP 511 Network Authentication Required"
+        ));
+        assert!(!is_auth_http_status_error(
+            "认证页返回 HTTP 405 Method Not Allowed"
+        ));
         server.join().unwrap();
     }
 
