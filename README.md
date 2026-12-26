@@ -30,10 +30,18 @@
 
 ## 快速使用（Windows 10 / 11）
 
-1. 从 [Releases](../../releases) 下载 `AirPass-*-win64.zip` 和同一版本的 `SHA256SUMS.txt`。用 PowerShell 的 `Get-FileHash .\AirPass-*-win64.zip` 核对 SHA-256，匹配后解压。
-2. 双击 `AirPass.exe` 运行，或双击 `创建桌面快捷方式.bat` 在桌面生成图标。
+1. 从 [Releases](../../releases) 选择安装版 `AirPass-*-setup.exe` 或便携版 `AirPass-*-win64.zip`，下载同一版本的 `SHA256SUMS.txt`，用 PowerShell 的 `Get-FileHash 文件名` 核对 SHA-256。
+2. 运行安装程序，或将 ZIP 解压后双击 `AirPass.exe`。从旧版 ZIP 迁移时，请先关闭旧版的开机启动和自动连接，从托盘退出。如果旧守护仍驻留，请注销并重新登录 Windows，然后安装并按需开启这两项。
 3. 在设置中为各 Wi-Fi 分别保存账号。第一个保存的网络默认为后台目标，新增档案不会切换目标。可在「后台目标网络」中切换，后台一次只管理一个网络。
 4. 如果读取配置失败，请先保留数据目录中的 `config.json` 和 `config.json.bak`。确认备份有效后，可退出应用与后台守护，用备份恢复主配置。
+
+## 软件更新与回退
+
+联网后默认每天检查一次 GitHub 正式版，可在「软件更新」关闭或手动检查。便携版会提示前往下载。安装版需要确认后才会更新并重启，下载或签名验证失败会取消操作。
+
+安装版会在升级前下载并验证当前版本的安装包。升级后，在「软件更新」中选择「回退」即可离线恢复上一个版本。只替换程序，保留当前网络配置。首次手动安装没有回退包。
+
+如果新版无法打开，默认回退包位于 `%LOCALAPPDATA%\CampusNet\updates\<新版版本号>\previous-setup.exe`。手动运行前请与上一版发布页的 SHA-256 核对。若文件缺失或不匹配，请从该发布页重新下载安装包。
 
 ## 从源码构建
 
@@ -52,7 +60,13 @@ cargo build --release --locked
 python ../scripts/probe_checks.py target/release/airpass.exe
 ```
 
-最后一行用 Python 3 标准库和本地 HTTP 服务验证 8 个联网场景，无需校园账号。推送新的 `v*` 标签后，GitHub Actions 会运行测试、编译打包并核对版本及标签指向，再发布 ZIP 和配套的 `SHA256SUMS.txt`。请勿移动已发布的标签。
+最后一行用 Python 3 标准库和本地 HTTP 服务验证 8 个联网场景，无需校园账号。普通 Cargo 构建为便携版。
+
+## 发布签名安装包
+
+首次发布前，按 [Tauri 更新器文档](https://v2.tauri.app/plugin/updater/) 在仓库外生成签名密钥并安全备份。将公钥内容保存为 GitHub Actions 变量 `AIRPASS_UPDATER_PUBKEY`，私钥内容和密码分别保存为密钥 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。后续版本沿用同一密钥对。更新签名与 Windows Authenticode 代码签名相互独立。
+
+推送与 Cargo 和 Tauri 版本一致的新 `v*` 标签后，GitHub Actions 会测试并发布 ZIP、安装包、签名、`latest.json` 和 `SHA256SUMS.txt`。缺少签名配置时发布会失败。预发布版本不参与自动检查。请勿移动已发布的标签或删除旧版安装包和清单，升级时需要它们来创建回退包。
 
 ## 开源许可
 

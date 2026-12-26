@@ -5,7 +5,7 @@
   const invoke = tauri?.core?.invoke;
   const appWindow = tauri?.window?.getCurrentWindow?.();
 
-  const PAGE_TITLES = { overview: "网络", settings: "设置" };
+  const PAGE_TITLES = { overview: "网络", settings: "设置", updates: "软件更新" };
 
   const AUTH_LABELS = {
     WPA3SAE: "WPA3 个人",
@@ -106,10 +106,114 @@
       s.classList.toggle("active", s.id === `page-${page}`);
     });
     $("page-title").textContent = PAGE_TITLES[page] || page;
+    $("btn-header-refresh").hidden = page === "updates";
   }
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.addEventListener("click", () => navigate(b.dataset.page));
   });
+
+  // ---------- Software updates ----------
+  const releases = "https://github.com/royxzyz8393-prog/AirPass/releases";
+  const updateDialog = $("update-dialog");
+  const updateMessage = $("update-message");
+  const checkButton = $("check-update");
+  const installButton = $("apply-update");
+  const autoUpdate = $("auto-update");
+  let build;
+  let offered;
+  let lastCheck = 0;
+
+  async function initUpdates() {
+    build = await invoke("update_status");
+    $("app-version").textContent = `版本 ${build.version} · ${build.installed ? "安装版" : "便携版"}`;
+    autoUpdate.checked = localStorage.getItem("auto-update") !== "off";
+    lastCheck = Number(localStorage.getItem("update-check-time"));
+    $("rollback-message").textContent = !build.installed
+      ? "便携版可从版本记录下载旧版，解压到单独的文件夹使用。"
+      : build.damaged ? "回退包丢失或校验失败，请从版本记录重新下载安装包。"
+      : build.previous ? `已保存 ${build.previous}，可离线恢复。网络设置会保留。`
+      : "首次在应用内更新后，可从这里恢复上一版本。";
+    $("revert-update").disabled = !build.previous;
+    installButton.textContent = build.installed ? "立即更新" : "前往下载";
+    checkButton.disabled = false;
+    showVersion(localStorage.getItem("update-version") === build.version
+      ? localStorage.getItem("update-offer") : null);
+    checkWhenOnline();
+  }
+
+  function showVersion(version) {
+    offered = version;
+    $("update-dot").hidden = !offered;
+    installButton.hidden = !offered;
+    updateMessage.textContent = offered ? `发现新版本 ${offered}`
+      : lastCheck ? `上次检查于 ${new Date(lastCheck).toLocaleString()}` : "尚未检查更新";
+  }
+
+  async function checkVersion() {
+    checkButton.disabled = true;
+    installButton.disabled = true;
+    updateMessage.textContent = "正在检查更新…";
+    lastCheck = Date.now();
+    try {
+      const version = await invoke("check_update");
+      localStorage.setItem("update-check-time", String(lastCheck));
+      localStorage.setItem("update-version", build.version);
+      localStorage.setItem("update-offer", version || "");
+      showVersion(version);
+      if (!version) updateMessage.textContent = "已是最新版本";
+    } catch (err) {
+      updateMessage.textContent = String(err);
+    } finally {
+      checkButton.disabled = false;
+      installButton.disabled = false;
+    }
+  }
+
+  function checkWhenOnline() {
+    if (build && autoUpdate.checked && state.dashboard?.check.online
+      && Date.now() - lastCheck >= 86400000 && !checkButton.disabled) checkVersion();
+  }
+  autoUpdate.addEventListener("change", () => {
+    localStorage.setItem("auto-update", autoUpdate.checked ? "on" : "off");
+    checkWhenOnline();
+  });
+  checkButton.addEventListener("click", checkVersion);
+  $("release-history").addEventListener("click", () => invoke("open_external", { target: releases }));
+  installButton.addEventListener("click", () => build.installed
+    ? confirmInstall(false) : invoke("open_external", { target: releases + "/latest" }));
+  $("revert-update").addEventListener("click", () => confirmInstall(true));
+  $("cancel-update").addEventListener("click", () => updateDialog.close());
+  updateDialog.addEventListener("cancel", (e) => {
+    if ($("confirm-update").disabled) e.preventDefault();
+  });
+
+  function confirmInstall(revert) {
+    if (state.busy || state.saveBusy || state.targetBusy || state.connectingSsid) {
+      showToast("请等当前操作完成后再试", "warn");
+      return;
+    }
+    const version = revert ? build.previous : offered;
+    const action = revert ? "回退" : "更新";
+    const confirm = $("confirm-update");
+    $("update-title").textContent = `${action}到 AirPass ${version}？`;
+    $("update-detail").textContent = (revert ? "将验证本地回退包。" : "将下载新版本，并备份当前版本的安装包。")
+      + "安装时会退出并重启 AirPass，已保存的网络设置会保留。"
+      + (state.profileDirty ? "未保存的修改将丢失。" : "");
+    confirm.textContent = action + "并重启";
+    confirm.onclick = async () => {
+      confirm.disabled = $("cancel-update").disabled = true;
+      $("update-detail").textContent = "正在核对版本…";
+      try {
+        await invoke("install_update", { version, revert });
+      } catch (err) {
+        updateDialog.close();
+        updateMessage.textContent = String(err);
+      } finally {
+        confirm.disabled = $("cancel-update").disabled = false;
+      }
+    };
+    updateDialog.showModal();
+  }
 
   // ---------- Native <dialog> Wi-Fi Password Sheet ----------
   const joinDialog = $("wifi-join-dialog");
@@ -422,6 +526,7 @@
   // ---------- Render ----------
   function renderDashboard(data) {
     state.dashboard = data;
+    checkWhenOnline();
     const { wifi, check, autostart, config, last_protocol } = data;
     if (check.online || !wifi.connected || state.authFallback?.ssid !== wifi.ssid) {
       state.authFallback = null;
@@ -1024,6 +1129,8 @@
 
   // ---------- Startup ----------
   if (invoke) {
+    initUpdates().catch((err) => { updateMessage.textContent = String(err); });
+    tauri.event.listen("update-phase", (e) => { $("update-detail").textContent = e.payload; });
     refreshDashboard();
     rescanWifi(true);
 
