@@ -33,7 +33,7 @@ pub fn encrypt_ecb(plaintext: &[u8], key: &str) -> Result<Vec<u8>, String> {
     }
     let cipher = Aes128::new_from_slice(key_bytes).map_err(|e| e.to_string())?;
     let mut buf = pkcs7_pad(plaintext);
-    for chunk in buf.chunks_exact_mut(16) {
+    for chunk in buf.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(chunk.into());
     }
     Ok(buf)
@@ -49,7 +49,7 @@ pub fn decrypt_ecb(ciphertext: &[u8], key: &str) -> Result<Vec<u8>, String> {
     }
     let cipher = Aes128::new_from_slice(key_bytes).map_err(|e| e.to_string())?;
     let mut buf = ciphertext.to_vec();
-    for chunk in buf.chunks_exact_mut(16) {
+    for chunk in buf.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(chunk.into());
     }
     pkcs7_unpad(&buf)
