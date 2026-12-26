@@ -33,6 +33,12 @@ pub struct WifiSnapshot {
     pub reason: String,
 }
 
+impl WifiSnapshot {
+    pub fn is_connected_to(&self, ssid: &str) -> bool {
+        self.connected && !ssid.is_empty() && self.ssid == ssid
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WifiNetwork {
     pub ssid: String,

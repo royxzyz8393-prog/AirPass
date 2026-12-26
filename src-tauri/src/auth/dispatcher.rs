@@ -2,7 +2,10 @@
 
 use super::cache::{record_result, try_cached_protocol};
 use super::generic_form::try_generic_form;
-use super::{decode_html, detect_protocol_label, host_allowed, AuthResult, ProbeResult};
+use super::{
+    detect_protocol_label, extract_title, fetch_portal, host_allowed, AuthResult, PortalPage,
+    ProbeResult,
+};
 use crate::checker::{build_http_client, check_online};
 use crate::config::{self, Config, NetworkProfile};
 use crate::crypto;
@@ -10,7 +13,6 @@ use crate::diagnostics;
 use crate::drcom;
 use crate::protocols::{self, ProtocolOutcome};
 use crate::wifi;
-use regex::Regex;
 use std::sync::Mutex;
 
 fn finish_protocol_outcome(
@@ -152,8 +154,6 @@ pub async fn probe_portal_for_ssid(cfg: &Config, ssid: &str) -> ProbeResult {
         check.portal_url.clone()
     } else if !profile_portal.is_empty() {
         profile_portal
-    } else if !cfg.portal_url.is_empty() {
-        cfg.portal_url.clone()
     } else {
         return ProbeResult {
             ok: false,
@@ -168,48 +168,18 @@ pub async fn probe_portal_for_ssid(cfg: &Config, ssid: &str) -> ProbeResult {
         };
     };
 
-    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(&candidate))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return ProbeResult {
-                ok: false,
-                state: "unknown".into(),
-                label: "无法探测".into(),
-                severity: "warn".into(),
-                detail: e,
-                advice: String::new(),
-                url: String::new(),
-                portal_type: String::new(),
-                title: String::new(),
-            };
-        }
-    };
-
-    match client.get(&candidate).send().await {
-        Ok(resp) => {
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let bytes = resp.bytes().await.unwrap_or_default();
-            let html = decode_html(&bytes, &ct);
-            let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title>")
-                .ok()
-                .and_then(|re| re.captures(&html))
-                .map(|c| c[1].trim().to_string())
-                .unwrap_or_default();
-            let portal_type = detect_protocol_label(&candidate, &html);
+    match fetch_portal(cfg, &candidate, |_| {}).await {
+        Ok(page) => {
+            let title = extract_title(&page.html);
+            let portal_type = detect_protocol_label(&page.url, &page.html);
             ProbeResult {
                 ok: true,
                 state: "portal-suspected".into(),
                 label: format!("发现 {portal_type}"),
                 severity: "good".into(),
-                detail: candidate.clone(),
+                detail: page.url.clone(),
                 advice: String::new(),
-                url: candidate,
+                url: page.url,
                 portal_type: portal_type.into(),
                 title,
             }
@@ -230,12 +200,7 @@ pub async fn probe_portal_for_ssid(cfg: &Config, ssid: &str) -> ProbeResult {
 
 pub async fn run_login(cfg: &Config, emit: &(dyn Fn(&str, &str) + Send + Sync)) -> AuthResult {
     let snap = wifi::snapshot();
-    let ssid = if snap.connected && !snap.ssid.is_empty() {
-        snap.ssid
-    } else {
-        cfg.wifi_ssid.clone()
-    };
-    run_login_for_ssid(cfg, &ssid, emit).await
+    run_login_for_ssid(cfg, &snap.ssid, emit).await
 }
 
 pub async fn run_login_for_ssid(
@@ -254,17 +219,23 @@ pub async fn run_login_for_ssid(
     let result = run_login_inner(cfg, ssid, &traced_emit).await;
 
     let steps = trace_steps.into_inner().unwrap_or_default();
-    diagnostics::record_auth_trace(
-        cfg,
-        result.ok,
-        &result.status,
-        &result.protocol,
-        &result.strategy,
-        &result.portal_url,
-        &result.reason,
-        &steps,
-    );
+    diagnostics::record_auth_trace(cfg, &result, &steps);
     result
+}
+
+fn network_changed() -> AuthResult {
+    AuthResult {
+        ok: false,
+        status: "wifi-connect-failed".into(),
+        label: "未确认 Wi-Fi 连接".into(),
+        severity: "warn".into(),
+        reason: "Wi-Fi 尚未连接或已切换，请确认当前网络后重试。".into(),
+        advice: String::new(),
+        strategy: String::new(),
+        protocol: String::new(),
+        portal_url: String::new(),
+        bad_credentials: false,
+    }
 }
 
 async fn run_login_inner(
@@ -272,6 +243,9 @@ async fn run_login_inner(
     ssid: &str,
     emit: &(dyn Fn(&str, &str) + Send + Sync),
 ) -> AuthResult {
+    if ssid.is_empty() {
+        return network_changed();
+    }
     let profile = cfg.profile_for(ssid);
     let portal_auth_enabled = profile
         .as_ref()
@@ -340,47 +314,38 @@ async fn run_login_inner(
 
     emit(&format!("目标认证门户：{portal_url}"), "muted");
 
-    let client =
-        match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(&portal_url)) {
-            Ok(c) => c,
-            Err(e) => {
-                return AuthResult {
-                    ok: false,
-                    status: "network-error".into(),
-                    label: "网络层错误".into(),
-                    severity: "bad".into(),
-                    reason: e,
-                    advice: String::new(),
-                    strategy: String::new(),
-                    protocol: String::new(),
-                    portal_url,
-                    bad_credentials: false,
-                };
-            }
-        };
-
-    // 协议命中缓存快路径
+    // 探测可能耗时数秒，不能沿用探测前的连接状态发送凭据。
+    if !wifi::snapshot().is_connected_to(ssid) {
+        return network_changed();
+    }
     if let Some(res) = try_cached_protocol(cfg, ssid, &portal_url, profile.as_ref(), emit).await {
         return res;
     }
 
-    let page_html = match client.get(&portal_url).send().await {
-        Ok(resp) => {
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let bytes = resp.bytes().await.unwrap_or_default();
-            decode_html(&bytes, &ct)
-        }
-        Err(e) => {
-            emit(&format!("拉取门户页面失败：{e}"), "warn");
-            String::new()
+    let PortalPage {
+        url: portal_url,
+        html: page_html,
+        client,
+    } = match fetch_portal(cfg, &portal_url, |_| {}).await {
+        Ok(page) => page,
+        Err(reason) => {
+            return AuthResult {
+                ok: false,
+                status: "network-error".into(),
+                label: "无法访问认证页".into(),
+                severity: "warn".into(),
+                reason,
+                advice: String::new(),
+                strategy: String::new(),
+                protocol: String::new(),
+                portal_url,
+                bad_credentials: false,
+            };
         }
     };
-
+    if !wifi::snapshot().is_connected_to(ssid) {
+        return network_changed();
+    }
     let detected = detect_protocol_label(&portal_url, &page_html);
 
     // 路径 A：当前 SSID 未配置账号密码 → 安全尝试公共 Wi-Fi 免密一键放行（绝不泄露其它 Wi-Fi 凭据！）

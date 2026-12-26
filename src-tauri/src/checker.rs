@@ -108,7 +108,7 @@ fn decode_basic_html_entities(raw: &str) -> String {
         .to_string()
 }
 
-fn resolve_http_redirect(raw: &str, base_url: &str) -> Option<String> {
+pub(crate) fn resolve_http_redirect(raw: &str, base_url: &str) -> Option<String> {
     let cleaned = decode_basic_html_entities(raw);
     if cleaned.is_empty()
         || cleaned.starts_with('#')
@@ -228,11 +228,17 @@ pub fn extract_html_redirect_url(html: &str, base_url: &str) -> Option<String> {
     extract_html_redirect(html, base_url).map(|(_, url)| url)
 }
 
-enum ProbeOutcome {
-    Online { detail: String, status: u16 },
-    Redirect { portal: String, status: u16 },
-    Hijack { portal: String, status: u16 },
-    Error { kind: &'static str, detail: String },
+pub(crate) enum ProbeOutcome {
+    Online,
+    Redirect(String),
+    Hijack(&'static str, String),
+    HttpError,
+}
+
+pub(crate) struct ProbeResponse {
+    pub status: u16,
+    pub location: String,
+    pub outcome: ProbeOutcome,
 }
 
 pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
@@ -253,82 +259,69 @@ pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
-async fn probe_one(client: reqwest::Client, target: CheckTarget) -> ProbeOutcome {
-    let resp = match client.get(&target.url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return ProbeOutcome::Error {
-                kind: classify_reqwest_error(&e),
-                detail: format!("{} -> {}", target.url, e),
-            };
-        }
+fn matches_target(target: &CheckTarget, status: u16, body: &str) -> bool {
+    let expected = if target.expect_status == 0 {
+        200
+    } else {
+        target.expect_status
     };
+    status == expected
+        && (target.expect_text.is_empty()
+            || body
+                .to_lowercase()
+                .contains(&target.expect_text.to_lowercase()))
+}
 
+pub(crate) async fn probe_one(
+    client: &reqwest::Client,
+    target: &CheckTarget,
+) -> Result<ProbeResponse, reqwest::Error> {
+    let resp = client.get(&target.url).send().await?;
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
-
-    if (300..400).contains(&status) {
-        if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
-            if let Ok(loc_str) = loc.to_str() {
-                let resolved = url::Url::parse(&final_url)
-                    .ok()
-                    .and_then(|base| base.join(loc_str).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| loc_str.to_string());
-                return ProbeOutcome::Redirect {
-                    portal: resolved,
-                    status,
-                };
-            }
-        }
-    }
-
-    let ctype = resp
+    let location = resp
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(reqwest::header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .to_lowercase();
+        .to_owned();
 
-    let bytes = resp.bytes().await.unwrap_or_default();
-    let body = String::from_utf8_lossy(&bytes);
-    let body_lower = body.to_lowercase();
-
-    let matched = if target.expect_status > 0 && status == target.expect_status {
-        target.expect_text.is_empty() || body_lower.contains(&target.expect_text.to_lowercase())
-    } else if !target.expect_text.is_empty() {
-        status == 200 && body_lower.contains(&target.expect_text.to_lowercase())
+    let outcome = if resp.status().is_redirection() {
+        resolve_http_redirect(&location, &final_url)
+            .map(ProbeOutcome::Redirect)
+            .unwrap_or(ProbeOutcome::HttpError)
     } else {
-        status == 200
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        let body = crate::auth::decode_html(&resp.bytes().await?, &ctype);
+        if matches_target(target, status, &body) {
+            ProbeOutcome::Online
+        } else if status == 200 && !body.is_empty() {
+            let lower = body.to_lowercase();
+            if let Some((source, url)) = extract_html_redirect(&body, &final_url) {
+                ProbeOutcome::Hijack(source, url)
+            } else if ctype.contains("text/html")
+                || ["<html", "<form", "<!doctype", "<script", "<meta"]
+                    .iter()
+                    .any(|tag| lower.contains(tag))
+            {
+                ProbeOutcome::Hijack("html-body", final_url)
+            } else {
+                ProbeOutcome::HttpError
+            }
+        } else {
+            ProbeOutcome::HttpError
+        }
     };
-
-    if matched {
-        return ProbeOutcome::Online {
-            detail: format!("{} 返回预期内容", target.url),
-            status,
-        };
-    }
-
-    let extracted_redirect = extract_html_redirect_url(&body, &final_url);
-    let looks_html = ctype.contains("text/html")
-        || body_lower.contains("<html")
-        || body_lower.contains("<form")
-        || body_lower.contains("<!doctype")
-        || body_lower.contains("<script")
-        || body_lower.contains("<meta")
-        || extracted_redirect.is_some();
-
-    if status == 200 && !bytes.is_empty() && looks_html {
-        return ProbeOutcome::Hijack {
-            portal: extracted_redirect.unwrap_or(final_url),
-            status,
-        };
-    }
-
-    ProbeOutcome::Error {
-        kind: "http-error",
-        detail: format!("{} -> HTTP {}", target.url, status),
-    }
+    Ok(ProbeResponse {
+        status,
+        location,
+        outcome,
+    })
 }
 
 /// 并发竞速探测所有目标，首个确认在线立刻短路返回。
@@ -348,7 +341,7 @@ pub async fn check_online(cfg: &Config, timeout_override: Option<u64>) -> CheckR
     let mut set = JoinSet::new();
     for t in targets {
         let c = client.clone();
-        set.spawn(async move { probe_one(c, t).await });
+        set.spawn(async move { (probe_one(&c, &t).await, t.url) });
     }
 
     let mut redirect_portal: Option<(String, u16)> = None;
@@ -356,34 +349,33 @@ pub async fn check_online(cfg: &Config, timeout_override: Option<u64>) -> CheckR
     let mut first_err: Option<(&'static str, String)> = None;
 
     while let Some(res) = set.join_next().await {
-        if let Ok(outcome) = res {
-            match outcome {
-                ProbeOutcome::Online { detail, status } => {
+        let Ok((probe, url)) = res else { continue };
+        let error = match probe {
+            Ok(probe) => match probe.outcome {
+                ProbeOutcome::Online => {
                     set.abort_all();
                     return CheckResult::online(
-                        detail,
+                        format!("{url} 返回预期内容"),
                         started.elapsed().as_millis() as u64,
-                        status,
+                        probe.status,
                     );
                 }
-                ProbeOutcome::Redirect { portal, status } => {
-                    if redirect_portal.is_none() {
-                        redirect_portal = Some((portal, status));
-                    }
+                ProbeOutcome::Redirect(portal) => {
+                    redirect_portal.get_or_insert((portal, probe.status));
+                    continue;
                 }
-                ProbeOutcome::Hijack { portal, status } => {
-                    if hijack_portal.is_none() {
-                        hijack_portal = Some((portal, status));
-                    }
+                ProbeOutcome::Hijack(_, portal) => {
+                    hijack_portal.get_or_insert((portal, probe.status));
+                    continue;
                 }
-                ProbeOutcome::Error { kind, detail } => {
-                    if first_err.is_none()
-                        || first_err.as_ref().is_some_and(|(k, _)| *k == "unreachable")
-                    {
-                        first_err = Some((kind, detail));
-                    }
+                ProbeOutcome::HttpError => {
+                    ("http-error", format!("{url} -> HTTP {}", probe.status))
                 }
-            }
+            },
+            Err(err) => (classify_reqwest_error(&err), format!("{url} -> {err}")),
+        };
+        if first_err.is_none() || first_err.as_ref().is_some_and(|(k, _)| *k == "unreachable") {
+            first_err = Some(error);
         }
     }
 
@@ -401,6 +393,24 @@ pub async fn check_online(cfg: &Config, timeout_override: Option<u64>) -> CheckR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_requires_both_the_configured_status_and_text() {
+        let mut target = CheckTarget {
+            url: "http://localhost/generate_204".into(),
+            expect_status: 204,
+            expect_text: String::new(),
+        };
+        assert!(matches_target(&target, 204, ""));
+        assert!(!matches_target(&target, 200, "<form>Login</form>"));
+        target.expect_text = "OK".into();
+        target.expect_status = 201;
+        assert!(!matches_target(&target, 200, "OK"));
+        assert!(!matches_target(&target, 201, "Login"));
+        assert!(matches_target(&target, 201, "ok"));
+        target.expect_status = 0;
+        assert!(matches_target(&target, 200, "OK"));
+    }
 
     #[test]
     fn extracts_meta_refresh_redirect_and_decodes_entities() {

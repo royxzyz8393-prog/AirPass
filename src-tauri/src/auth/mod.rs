@@ -55,6 +55,81 @@ pub(crate) fn decode_html(bytes: &[u8], content_type: &str) -> String {
     cow.into_owned()
 }
 
+pub(crate) struct PortalPage {
+    pub url: String,
+    pub html: String,
+    pub client: reqwest::Client,
+}
+
+pub(crate) struct PortalHop<'a> {
+    pub url: &'a str,
+    pub status: u16,
+    pub headers: &'a reqwest::header::HeaderMap,
+    pub redirect: Option<(&'static str, &'a str)>,
+}
+
+/// 只跟随页面读取的跳转。每一跳按实际目标重新应用 TLS 策略，不自动重发登录请求。
+pub(crate) async fn fetch_portal(
+    cfg: &crate::config::Config,
+    start: &str,
+    mut on_hop: impl FnMut(PortalHop<'_>),
+) -> Result<PortalPage, String> {
+    use crate::checker::{build_http_client, extract_html_redirect, resolve_http_redirect};
+    use reqwest::header::{CONTENT_TYPE, LOCATION};
+
+    let mut url = start.to_owned();
+    let mut visited = std::collections::HashSet::new();
+    for _ in 0..6 {
+        if !visited.insert(url.clone()) {
+            return Err("认证页发生循环跳转".into());
+        }
+        let client = build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(&url))?;
+        let mut response = client.get(&url).send().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        let headers = std::mem::take(response.headers_mut());
+        let ct = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+        let html = decode_html(&bytes, ct);
+        let next = if status.is_redirection() {
+            headers
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| resolve_http_redirect(v, &url))
+                .map(|next| ("http-3xx", next))
+        } else if status.is_success() {
+            extract_html_redirect(&html, &url)
+        } else {
+            None
+        };
+        on_hop(PortalHop {
+            url: &url,
+            status: status.as_u16(),
+            headers: &headers,
+            redirect: next.as_ref().map(|(kind, value)| (*kind, value.as_str())),
+        });
+        if let Some((_, target)) = next {
+            url = target;
+        } else if status.is_success() {
+            return Ok(PortalPage { url, html, client });
+        } else {
+            return Err(format!("认证页返回 HTTP {status}"));
+        }
+    }
+    Err("认证页跳转次数过多".into())
+}
+
+pub(crate) fn extract_title(html: &str) -> String {
+    static TITLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TITLE
+        .get_or_init(|| regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap())
+        .captures(html)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_default()
+}
+
 pub fn detect_protocol_label(portal_url: &str, html: &str) -> &'static str {
     if protocols::srun::looks_like_srun(portal_url, html) {
         "深澜 Srun"
@@ -106,6 +181,49 @@ pub(super) fn host_allowed(target: &str, portal_url: &str, trusted_hosts: &[Stri
 mod tests {
     use super::*;
     use crate::config::{Config, NetworkProfile};
+
+    #[tokio::test]
+    async fn follows_relative_portal_redirects_and_stops_on_loops() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (path, response) in [
+                ("/start", "302 Found\r\nLocation: /bridge\r\n\r\n"),
+                ("/bridge", "302 Found\r\nLocation: landing\r\n\r\n"),
+                (
+                    "/landing",
+                    "200 OK\r\n\r\n<title>Campus</title><form></form>",
+                ),
+                ("/loop", "302 Found\r\nLocation: /loop\r\n\r\n"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 {response}").unwrap();
+            }
+        });
+        let cfg = Config::default();
+        let mut hops = Vec::new();
+        let page = fetch_portal(&cfg, &format!("{origin}/start"), |hop| {
+            hops.push(hop.status)
+        })
+        .await
+        .unwrap();
+        assert_eq!(hops, [302, 302, 200]);
+        assert_eq!(page.url, format!("{origin}/landing"));
+        assert_eq!(extract_title(&page.html), "Campus");
+        let loop_result = fetch_portal(&cfg, &format!("{origin}/loop"), |_| {}).await;
+        assert!(matches!(loop_result, Err(e) if e.contains("循环跳转")));
+        server.join().unwrap();
+    }
 
     #[test]
     fn protocol_fingerprint_disambiguation() {
@@ -159,10 +277,12 @@ mod tests {
 
     #[test]
     fn per_ssid_profile_isolation_prevents_credential_leak() {
-        let mut cfg = Config::default();
-        cfg.wifi_ssid = "Campus-5G".into();
-        cfg.username = "20240001".into();
-        cfg.password_enc = "dpapi:secret".into();
+        let mut cfg = Config {
+            wifi_ssid: "Campus-5G".into(),
+            username: "20240001".into(),
+            password_enc: "dpapi:secret".into(),
+            ..Config::default()
+        };
         cfg.upsert_profile(
             "Office-WiFi",
             NetworkProfile {
@@ -177,5 +297,9 @@ mod tests {
         assert_eq!(cfg.profile_for("Office-WiFi").unwrap().username, "alice");
         // 连接到陌生公共 Wi-Fi 时绝不返回其它网络的凭据！
         assert!(cfg.profile_for("Starbucks Free WiFi").is_none());
+        assert!(cfg.profile_for("").is_none());
+        cfg.wifi_ssid.clear();
+        assert!(cfg.profile_for("Starbucks Free WiFi").is_none());
+        assert!(cfg.profile_for("").is_none());
     }
 }

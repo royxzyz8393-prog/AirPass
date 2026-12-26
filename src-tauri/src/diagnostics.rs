@@ -1,16 +1,16 @@
-//! 脱敏诊断信息采集与导出（自动抹除账号、密码、Cookie、Token 等敏感信息）。
+//! 脱敏诊断信息采集与导出，分享前仍需预览。
 //!
-//! 仅保留协议探测流程、HTTP 状态码、重定向链、表单结构元数据与脱敏 HTML 片段，
+//! 仅保留协议探测流程、HTTP 状态码、重定向链和表单结构，不导出网页源码，
 //! 方便用户在遇到验证码、滑块或未适配校园网协议时安全地反馈与排查。
 
 use crate::auth;
-use crate::checker::{self, build_http_client, extract_html_redirect};
+use crate::checker::{self, build_http_client, ProbeOutcome};
 use crate::config::{self, Config};
 use crate::crypto;
 use crate::wifi;
 use regex::{Captures, Regex};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -18,8 +18,6 @@ use std::time::Instant;
 use zeroize::Zeroizing;
 
 const REDACTED: &str = "[REDACTED]";
-const MAX_REDIRECT_HOPS: usize = 6;
-const MAX_HTML_SNIPPET_CHARS: usize = 4000;
 
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "user",
@@ -136,7 +134,6 @@ pub struct PortalAnalysis {
     pub detected_protocol: String,
     pub title: String,
     pub forms: Vec<FormMeta>,
-    pub redacted_html_snippet: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,25 +175,16 @@ fn auth_trace_slot() -> &'static Mutex<Option<AuthTraceSnapshot>> {
 }
 
 /// 记录最近一次静默认证的脱敏流程，便于失败后导出排障信息。
-pub fn record_auth_trace(
-    cfg: &Config,
-    ok: bool,
-    status: &str,
-    protocol: &str,
-    strategy: &str,
-    portal_url: &str,
-    reason: &str,
-    steps: &[String],
-) {
+pub fn record_auth_trace(cfg: &Config, result: &auth::AuthResult, steps: &[String]) {
     let redactor = Redactor::from_config(cfg);
     let snapshot = AuthTraceSnapshot {
         recorded_at: config::local_datetime_string(),
-        ok,
-        status: status.to_string(),
-        protocol: protocol.to_string(),
-        strategy: strategy.to_string(),
-        portal_url: redactor.redact_url(portal_url),
-        reason: redactor.redact_text(reason),
+        ok: result.ok,
+        status: result.status.clone(),
+        protocol: result.protocol.clone(),
+        strategy: result.strategy.clone(),
+        portal_url: redactor.redact_url(&result.portal_url),
+        reason: redactor.redact_text(&result.reason),
         steps: steps.iter().map(|s| redactor.redact_text(s)).collect(),
     };
     if let Ok(mut guard) = auth_trace_slot().lock() {
@@ -243,7 +231,7 @@ impl Redactor {
         }
 
         // 按长度倒序替换，避免短子串抢先部分替换导致长凭据残留
-        raw_secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+        raw_secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         Self {
             secrets: raw_secrets,
         }
@@ -256,7 +244,7 @@ impl Redactor {
             .filter(|s| s.len() >= 2)
             .map(|s| Zeroizing::new((*s).to_string()))
             .collect();
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         Self { secrets }
     }
 
@@ -374,52 +362,6 @@ impl Redactor {
         });
         step5.into_owned()
     }
-
-    pub fn redact_html(&self, html: &str, max_chars: usize) -> String {
-        static DATA_URI_RE: OnceLock<Regex> = OnceLock::new();
-        static INPUT_TAG_RE: OnceLock<Regex> = OnceLock::new();
-        static VALUE_ATTR_RE: OnceLock<Regex> = OnceLock::new();
-        static URL_IN_HTML_RE: OnceLock<Regex> = OnceLock::new();
-
-        let data_uri_re = DATA_URI_RE.get_or_init(|| {
-            Regex::new(r"(?i)(data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=\s]{32,}")
-                .unwrap()
-        });
-        let input_tag_re = INPUT_TAG_RE.get_or_init(|| Regex::new(r"(?is)<input\b[^>]*>").unwrap());
-        let value_attr_re = VALUE_ATTR_RE.get_or_init(|| {
-            Regex::new(r#"(?is)(\bvalue\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#).unwrap()
-        });
-        let url_in_html_re =
-            URL_IN_HTML_RE.get_or_init(|| Regex::new(r#"https?://[^\s"'<>]+"#).unwrap());
-
-        let no_b64 = data_uri_re.replace_all(html, "${1}[OMITTED]");
-
-        // 对所有 <input> 标签内的非按钮 value 进行脱敏，防止泄露预填账号/隐藏 Token/CSRF
-        let inputs_clean = input_tag_re.replace_all(&no_b64, |caps: &Captures| {
-            let tag = &caps[0];
-            let low = tag.to_ascii_lowercase();
-            let is_button_like = low.contains("type=\"submit\"")
-                || low.contains("type='submit'")
-                || low.contains("type=\"button\"")
-                || low.contains("type='button'")
-                || low.contains("type=\"reset\"")
-                || low.contains("type='reset'");
-            if is_button_like {
-                tag.to_string()
-            } else {
-                value_attr_re
-                    .replace_all(tag, |vc: &Captures| format!("{}\"{}\"", &vc[1], REDACTED))
-                    .into_owned()
-            }
-        });
-
-        // 脱敏 HTML 中内嵌的 http(s) URL 查询参数
-        let urls_clean =
-            url_in_html_re.replace_all(&inputs_clean, |caps: &Captures| self.redact_url(&caps[0]));
-
-        let fully_redacted = self.redact_text(&urls_clean);
-        truncate_utf8(&fully_redacted, max_chars)
-    }
 }
 
 fn percent_encode_simple(s: &str) -> String {
@@ -473,20 +415,6 @@ fn looks_like_token_value(val: &str) -> bool {
     v.len() >= 32
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '/' | '='))
-}
-
-fn truncate_utf8(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let mut end = 0usize;
-    for (idx, (byte_idx, _)) in s.char_indices().enumerate() {
-        if idx == max_chars {
-            end = byte_idx;
-            break;
-        }
-    }
-    format!("{}\n<!-- [TRUNCATED] -->", &s[..end])
 }
 
 fn extract_forms_meta(html: &str, base_url: &str, redactor: &Redactor) -> Vec<FormMeta> {
@@ -562,15 +490,16 @@ fn extract_forms_meta(html: &str, base_url: &str, redactor: &Redactor) -> Vec<Fo
     out
 }
 
-fn extract_title(html: &str) -> String {
-    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
-    re.captures(html)
-        .map(|c| c[1].trim().to_string())
-        .unwrap_or_default()
+fn analyze_portal(url: &str, html: &str, redactor: &Redactor) -> PortalAnalysis {
+    PortalAnalysis {
+        final_url: redactor.redact_url(url),
+        detected_protocol: auth::detect_protocol_label(url, html).into(),
+        title: redactor.redact_text(&auth::extract_title(html)),
+        forms: extract_forms_meta(html, url, redactor),
+    }
 }
 
-/// 采集当前网络的脱敏诊断报告（探测目标、重定向链、协议识别与脱敏 HTML 片段）。
+/// 仅导出脱敏后的门户特征和表单结构，避免在页面片段中保留动态令牌。
 pub async fn collect_diagnostics(cfg: &Config) -> DiagnosticReport {
     let redactor = Redactor::from_config(cfg);
     let snap = tokio::task::spawn_blocking(wifi::snapshot)
@@ -595,82 +524,34 @@ pub async fn collect_diagnostics(cfg: &Config) -> DiagnosticReport {
     };
 
     let mut probes = Vec::new();
-    let mut portal_seed: Option<String> = None;
+    let mut redirect = None;
+    let mut hijack = None;
 
     if let Ok(client) = build_http_client(cfg, cfg.request_timeout.min(5), false) {
         for target in &cfg.check_urls {
             let started = Instant::now();
-            match client.get(&target.url).send().await {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let final_url = resp.url().to_string();
-                    let loc_raw = resp
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let ct = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let bytes = resp.bytes().await.unwrap_or_default();
-                    let latency_ms = started.elapsed().as_millis() as u64;
-
-                    let (outcome, extracted_raw, redirect_source) = if (300..400).contains(&status)
-                        && !loc_raw.is_empty()
-                    {
-                        let resolved = url::Url::parse(&final_url)
-                            .ok()
-                            .and_then(|b| b.join(&loc_raw).ok())
-                            .map(|u| u.to_string())
-                            .unwrap_or_else(|| loc_raw.clone());
-                        if portal_seed.is_none() {
-                            portal_seed = Some(resolved.clone());
+            match checker::probe_one(&client, target).await {
+                Ok(probe) => {
+                    let (outcome, portal, source) = match probe.outcome {
+                        ProbeOutcome::Online => ("online", String::new(), ""),
+                        ProbeOutcome::Redirect(url) => {
+                            redirect.get_or_insert_with(|| url.clone());
+                            ("redirect", url, "http-3xx")
                         }
-                        ("redirect".to_string(), resolved, "http-3xx".to_string())
-                    } else {
-                        let body = auth::decode_html(&bytes, &ct);
-                        let body_low = body.to_lowercase();
-                        let matched = if target.expect_status > 0 && status == target.expect_status
-                        {
-                            target.expect_text.is_empty()
-                                || body_low.contains(&target.expect_text.to_lowercase())
-                        } else if !target.expect_text.is_empty() {
-                            status == 200 && body_low.contains(&target.expect_text.to_lowercase())
-                        } else {
-                            status == 200
-                        };
-
-                        if matched {
-                            ("online".to_string(), String::new(), String::new())
-                        } else if status == 200 && !bytes.is_empty() {
-                            if let Some((src, url)) = extract_html_redirect(&body, &final_url) {
-                                if portal_seed.is_none() {
-                                    portal_seed = Some(url.clone());
-                                }
-                                ("hijack".to_string(), url, src.to_string())
-                            } else {
-                                if portal_seed.is_none() {
-                                    portal_seed = Some(final_url.clone());
-                                }
-                                ("hijack".to_string(), final_url, "html-body".to_string())
-                            }
-                        } else {
-                            ("http-error".to_string(), String::new(), String::new())
+                        ProbeOutcome::Hijack(source, url) => {
+                            hijack.get_or_insert_with(|| url.clone());
+                            ("hijack", url, source)
                         }
+                        ProbeOutcome::HttpError => ("http-error", String::new(), ""),
                     };
-
                     probes.push(ProbeTraceEntry {
                         probe_url: redactor.redact_url(&target.url),
-                        http_status: status,
-                        outcome,
-                        latency_ms,
-                        location_header: redactor.redact_url(&loc_raw),
-                        extracted_portal_url: redactor.redact_url(&extracted_raw),
-                        redirect_source,
+                        http_status: probe.status,
+                        outcome: outcome.into(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        location_header: redactor.redact_url(&probe.location),
+                        extracted_portal_url: redactor.redact_url(&portal),
+                        redirect_source: source.into(),
                         error: String::new(),
                     });
                 }
@@ -690,155 +571,61 @@ pub async fn collect_diagnostics(cfg: &Config) -> DiagnosticReport {
         }
     }
 
-    if portal_seed.is_none() {
-        let prof_url = cfg
-            .profile_for(&snap.ssid)
+    let seed = redirect.or(hijack).or_else(|| {
+        cfg.profile_for(&snap.ssid)
             .map(|p| p.portal_url)
             .filter(|u| !u.is_empty())
-            .or_else(|| (!cfg.portal_url.is_empty()).then(|| cfg.portal_url.clone()));
-        portal_seed = prof_url;
-    }
-
+    });
     let mut redirect_chain = Vec::new();
-    let mut final_portal_url = String::new();
-    let mut final_portal_html = String::new();
-
-    if let Some(start_url) = portal_seed {
-        let mut current = start_url;
-        let mut visited = HashSet::new();
-
-        for step in 1..=MAX_REDIRECT_HOPS {
-            if !visited.insert(current.clone()) {
-                break;
+    let mut portal_analysis = None;
+    if let Some(start) = seed {
+        let page = auth::fetch_portal(cfg, &start, |hop| {
+            let mut headers = BTreeMap::new();
+            for name in SAFE_RESPONSE_HEADERS {
+                if let Some(val) = hop.headers.get(*name).and_then(|v| v.to_str().ok()) {
+                    headers.insert((*name).to_string(), redactor.redact_header(name, val));
+                }
             }
-            let client = match build_http_client(
-                cfg,
-                cfg.request_timeout.min(6),
-                cfg.tls_insecure_for(&current),
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    redirect_chain.push(RedirectHop {
-                        step,
-                        url: redactor.redact_url(&current),
-                        http_status: 0,
-                        content_type: String::new(),
-                        redirect_kind: "error".into(),
-                        next_url: String::new(),
-                        headers: BTreeMap::new(),
-                        error: redactor.redact_text(&e),
-                    });
-                    break;
-                }
-            };
-
-            match client.get(&current).send().await {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let content_type = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-
-                    let mut safe_headers = BTreeMap::new();
-                    for (k, v) in resp.headers() {
-                        let name = k.as_str().to_ascii_lowercase();
-                        if SAFE_RESPONSE_HEADERS.contains(&name.as_str()) {
-                            if let Ok(val_str) = v.to_str() {
-                                safe_headers
-                                    .insert(name.clone(), redactor.redact_header(&name, val_str));
-                            }
-                        }
-                    }
-
-                    let loc_raw = resp
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-
-                    let bytes = resp.bytes().await.unwrap_or_default();
-                    let html = auth::decode_html(&bytes, &content_type);
-
-                    let (redirect_kind, next_raw) = if (300..400).contains(&status) {
-                        if let Some(loc) = loc_raw {
-                            let resolved = url::Url::parse(&current)
-                                .ok()
-                                .and_then(|b| b.join(&loc).ok())
-                                .map(|u| u.to_string())
-                                .unwrap_or(loc);
-                            ("http-3xx".to_string(), Some(resolved))
+            let (kind, next) = hop.redirect.unwrap_or(("none", ""));
+            redirect_chain.push(RedirectHop {
+                step: redirect_chain.len() + 1,
+                url: redactor.redact_url(hop.url),
+                http_status: hop.status,
+                content_type: headers.get("content-type").cloned().unwrap_or_default(),
+                redirect_kind: kind.into(),
+                next_url: redactor.redact_url(next),
+                headers,
+                error: String::new(),
+            });
+        })
+        .await;
+        match page {
+            Ok(page) => portal_analysis = Some(analyze_portal(&page.url, &page.html, &redactor)),
+            Err(error) => {
+                let url = redirect_chain
+                    .last()
+                    .map(|hop| {
+                        if hop.next_url.is_empty() {
+                            &hop.url
                         } else {
-                            ("none".to_string(), None)
+                            &hop.next_url
                         }
-                    } else if let Some((kind, next)) = extract_html_redirect(&html, &current) {
-                        (kind.to_string(), Some(next))
-                    } else {
-                        ("none".to_string(), None)
-                    };
-
-                    let next_redacted = next_raw
-                        .as_deref()
-                        .map(|u| redactor.redact_url(u))
-                        .unwrap_or_default();
-
-                    redirect_chain.push(RedirectHop {
-                        step,
-                        url: redactor.redact_url(&current),
-                        http_status: status,
-                        content_type,
-                        redirect_kind,
-                        next_url: next_redacted,
-                        headers: safe_headers,
-                        error: String::new(),
-                    });
-
-                    final_portal_url = current.clone();
-                    if !html.is_empty() {
-                        final_portal_html = html;
-                    }
-
-                    if let Some(next_url) = next_raw {
-                        current = next_url;
-                    } else {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    redirect_chain.push(RedirectHop {
-                        step,
-                        url: redactor.redact_url(&current),
-                        http_status: 0,
-                        content_type: String::new(),
-                        redirect_kind: "error".into(),
-                        next_url: String::new(),
-                        headers: BTreeMap::new(),
-                        error: redactor.redact_text(&e.to_string()),
-                    });
-                    break;
-                }
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| redactor.redact_url(&start));
+                redirect_chain.push(RedirectHop {
+                    step: redirect_chain.len() + 1,
+                    url,
+                    http_status: 0,
+                    content_type: String::new(),
+                    redirect_kind: "error".into(),
+                    next_url: String::new(),
+                    headers: BTreeMap::new(),
+                    error: redactor.redact_text(&error),
+                });
             }
         }
     }
-
-    let portal_analysis = if !final_portal_url.is_empty() || !final_portal_html.is_empty() {
-        let detected =
-            auth::detect_protocol_label(&final_portal_url, &final_portal_html).to_string();
-        let title = redactor.redact_text(&extract_title(&final_portal_html));
-        let forms = extract_forms_meta(&final_portal_html, &final_portal_url, &redactor);
-        let snippet = redactor.redact_html(&final_portal_html, MAX_HTML_SNIPPET_CHARS);
-        Some(PortalAnalysis {
-            final_url: redactor.redact_url(&final_portal_url),
-            detected_protocol: detected,
-            title,
-            forms,
-            redacted_html_snippet: snippet,
-        })
-    } else {
-        None
-    };
 
     let last_auth_trace = latest_auth_trace().map(|mut trace| {
         trace.portal_url = redactor.redact_url(&trace.portal_url);
@@ -930,11 +717,11 @@ mod tests {
     }
 
     #[test]
-    fn redacts_html_inputs_scripts_and_preserves_structure() {
+    fn exported_portal_keeps_form_metadata_without_html_values_or_meta_tokens() {
         let redactor = Redactor::with_extra_secrets(&["alice2026", "TopSecret99"]);
         let html = r#"
         <html>
-          <head><title>Campus Portal</title></head>
+          <head><title>Campus Portal</title><meta name="csrf-token" content="csrf_meta_demo"></head>
           <body>
             <form action="/eportal/login?token=secret_tok_999&amp;ac_id=3" method="POST">
               <input type="text" name="username" value="alice2026" />
@@ -949,18 +736,18 @@ mod tests {
           </body>
         </html>"#;
 
-        let clean = redactor.redact_html(html, 4000);
+        let analysis = analyze_portal("http://10.0.0.1/index.jsp", html, &redactor);
+        let clean = serde_json::to_string(&analysis).unwrap();
+        assert!(!clean.contains("csrf_meta_demo"));
         assert!(!clean.contains("alice2026"));
         assert!(!clean.contains("TopSecret99"));
         assert!(!clean.contains("csrf_val_12345"));
         assert!(!clean.contains("tok_live_abc"));
         assert!(!clean.contains("secret_tok_999"));
         assert!(!clean.contains("secret_session"));
-        assert!(clean.contains("<form"));
-        assert!(clean.contains("value=\"登录\""));
+        assert_eq!(analysis.title, "Campus Portal");
         assert!(clean.contains("ac_id=3"));
-
-        let forms = extract_forms_meta(html, "http://10.0.0.1/index.jsp", &redactor);
+        let forms = analysis.forms;
         assert_eq!(forms.len(), 1);
         assert_eq!(forms[0].method, "POST");
         assert!(!forms[0].action.contains("secret_tok_999"));
