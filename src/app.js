@@ -26,8 +26,11 @@
     currentPage: "overview",
     editingSsid: null,
     profileRequest: 0,
+    profileDirty: false,
     dashboardRequest: 0,
     settingsInitialized: false,
+    saveBusy: false,
+    targetBusy: false,
     joinContext: null,
     joinBusy: false,
     showNetDetail: false,
@@ -222,6 +225,7 @@
 
     setJoinError("");
     setJoinBusy(true);
+    const startProfileRequest = state.profileRequest;
     try {
       const secured = ctx.isOther ? passphrase.length > 0 : true;
       const res = await invoke("connect_wifi_network", {
@@ -250,17 +254,53 @@
       joinDialog.close();
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
-      await handleAuthResult(res, ssid);
+      await handleAuthResult(res, ssid, { profileRequest: startProfileRequest });
       await refreshDashboard();
       await rescanWifi(false);
     } catch (err) {
+      const msg = String(err);
+      if (msg.includes("已连接") && msg.includes("未保存")) {
+        setJoinBusy(false);
+        joinDialog.close();
+        showToast(msg, "warn");
+        await refreshDashboard();
+        await rescanWifi(false);
+        return;
+      }
       setJoinBusy(false);
-      setJoinError(String(err));
+      setJoinError(msg);
       shakeJoinDialog();
     }
   });
 
   // ---------- Profile Binding ----------
+  function syncSaveAndTargetControls() {
+    const saveBtn = $("btn-save");
+    if (saveBtn) {
+      const ssid = $("in-ssid").value.trim();
+      saveBtn.disabled = state.saveBusy || state.targetBusy || !state.editingSsid || ssid !== state.editingSsid;
+    }
+    const target = $("target-ssid");
+    if (target) {
+      const hasSaved = Boolean(state.dashboard?.config?.saved_ssids?.length);
+      target.disabled = !hasSaved || state.saveBusy || state.targetBusy;
+    }
+  }
+
+  function syncAutoConnectControl(config) {
+    const toggleAuto = $("toggle-auto");
+    if (toggleAuto) {
+      toggleAuto.checked = Boolean(config.auto_enabled);
+      toggleAuto.disabled = !config.auto_enabled && !config.configured;
+    }
+    const autoHint = $("auto-connect-hint");
+    if (autoHint) {
+      const waiting = Boolean(config.auto_enabled && !config.configured);
+      autoHint.textContent = waiting ? "已启用，等待配置" : "";
+      autoHint.hidden = !waiting;
+    }
+  }
+
   function fillProfileFields(p) {
     $("in-portal").value = p.portal_url || "";
     $("in-account").value = p.username || "";
@@ -275,13 +315,14 @@
     $("in-password").placeholder = p.has_password
       ? (p.password_valid ? "已保存（留空不改）" : "需重新输入密码")
       : "输入认证密码";
+    state.profileDirty = false;
   }
 
   async function loadProfileForSsid(ssid, portalUrl) {
     if (!invoke) return;
     const request = ++state.profileRequest;
     state.editingSsid = null;
-    $("btn-save").disabled = true;
+    syncSaveAndTargetControls();
     fillProfileFields({});
     if (!ssid) return;
     try {
@@ -290,15 +331,22 @@
       fillProfileFields(prof);
       if (portalUrl) $("in-portal").value = portalUrl;
       state.editingSsid = ssid;
-      $("btn-save").disabled = false;
+      syncSaveAndTargetControls();
     } catch (err) {
       if (request === state.profileRequest) showToast(String(err), "bad");
     }
   }
 
-  async function handleAuthResult(res, ssid) {
+  async function handleAuthResult(res, ssid, options = {}) {
     updateAuthFallback(res, ssid);
     if (res.status === "need-credentials" && ssid) {
+      const currentInputSsid = $("in-ssid").value.trim();
+      const requestChanged = options.profileRequest != null && options.profileRequest !== state.profileRequest;
+      const editingOther = state.currentPage === "settings"
+        && ((state.editingSsid && state.editingSsid !== ssid) || (currentInputSsid && currentInputSsid !== ssid));
+      const dirtyConflict = state.profileDirty
+        && (currentInputSsid !== ssid || options.profileRequest != null);
+      if (requestChanged || editingOther || dirtyConflict) return;
       $("in-ssid").value = ssid;
       await loadProfileForSsid(ssid, res.portal_url);
       if (state.editingSsid === ssid) navigate("settings");
@@ -432,8 +480,8 @@
         loadProfileForSsid(initialSsid);
       } else {
         state.editingSsid = initialSsid;
-        $("btn-save").disabled = !initialSsid;
         fillProfileFields({ ...config, connect_mode: config.wifi_connect_mode });
+        syncSaveAndTargetControls();
       }
     }
 
@@ -442,8 +490,8 @@
     if (!config.wifi_ssid) choices.unshift(new Option(choices.length ? "选择目标网络" : "请先保存网络", ""));
     target.replaceChildren(...choices);
     target.value = config.wifi_ssid;
-    target.disabled = !config.saved_ssids?.length;
-    $("toggle-auto").checked = Boolean(config.auto_enabled);
+    syncSaveAndTargetControls();
+    syncAutoConnectControl(config);
     $("toggle-autostart").checked = Boolean(autostart.enabled);
 
     updateSsidDatalist();
@@ -615,6 +663,7 @@
   async function doConnectWifi(net) {
     if (!invoke || state.connectingSsid) return;
     state.connectingSsid = net.ssid;
+    const startProfileRequest = state.profileRequest;
     renderWifiList();
     try {
       const res = await invoke("connect_wifi_network", {
@@ -637,7 +686,7 @@
       }
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
-      await handleAuthResult(res, net.ssid);
+      await handleAuthResult(res, net.ssid, { profileRequest: startProfileRequest });
       await refreshDashboard();
       await rescanWifi(false);
     } catch (e) {
@@ -706,13 +755,16 @@
     const btn = $("btn-connect-now");
     btn.disabled = true;
     btn.textContent = "处理中…";
+    const startProfileRequest = state.profileRequest;
     try {
       const ssid = state.dashboard?.wifi?.ssid || state.dashboard?.config?.wifi_ssid || "";
       const res = await invoke("connect_and_login", { ssid });
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
-      await handleAuthResult(res, ssid);
-      if (!res.ok && res.status !== "need-credentials" && state.currentPage === "settings" && state.authFallback) {
+      await handleAuthResult(res, ssid, { profileRequest: startProfileRequest });
+      const editingOther = state.currentPage === "settings"
+        && (startProfileRequest !== state.profileRequest || (state.editingSsid && state.editingSsid !== ssid));
+      if (!res.ok && res.status !== "need-credentials" && state.currentPage === "settings" && state.authFallback && !editingOther) {
         navigate("overview");
       }
       await refreshDashboard();
@@ -780,7 +832,7 @@
   }
 
   async function doSave() {
-    if (!invoke) return;
+    if (!invoke || state.saveBusy || state.targetBusy) return;
     const mode = document.querySelector('input[name="wifi_mode"]:checked')?.value || "open";
     const ssid = $("in-ssid").value.trim();
     if (!ssid || state.editingSsid !== ssid) return;
@@ -803,16 +855,24 @@
       custom_password: $("in-custom-pass").value.trim(),
       enable_auto: false,
     };
+    state.saveBusy = true;
+    syncSaveAndTargetControls();
     try {
       await invoke("save_settings", { payload });
-      if (request === state.profileRequest && payload.password && $("in-password").value === payload.password) {
-        $("in-password").value = "";
-        $("in-password").placeholder = "已保存（留空不改）";
+      if (request === state.profileRequest) {
+        state.profileDirty = false;
+        if (payload.password && $("in-password").value === payload.password) {
+          $("in-password").value = "";
+          $("in-password").placeholder = "已保存（留空不改）";
+        }
       }
       showToast(`已保存 ${ssid}`, "good");
       await refreshDashboard();
     } catch (e) {
       showToast(String(e), "bad");
+    } finally {
+      state.saveBusy = false;
+      syncSaveAndTargetControls();
     }
   }
 
@@ -849,10 +909,26 @@
     }
   });
 
+  [
+    "in-portal",
+    "in-account",
+    "in-password",
+    "in-service",
+    "in-custom-url",
+    "in-custom-user",
+    "in-custom-pass",
+  ].forEach((id) => {
+    $(id)?.addEventListener("input", () => { state.profileDirty = true; });
+  });
+  $("in-portal-auth")?.addEventListener("change", () => { state.profileDirty = true; });
+  document.querySelectorAll('input[name="wifi_mode"]').forEach((r) => {
+    r.addEventListener("change", () => { state.profileDirty = true; });
+  });
+
   $("in-ssid").addEventListener("input", () => {
     state.settingsInitialized = true;
     state.profileRequest++;
-    $("btn-save").disabled = !state.editingSsid || $("in-ssid").value.trim() !== state.editingSsid;
+    syncSaveAndTargetControls();
   });
   $("in-ssid").addEventListener("change", () => {
     const val = $("in-ssid").value.trim();
@@ -883,17 +959,19 @@
   $("target-ssid").addEventListener("change", async (e) => {
     const target = e.target;
     const ssid = target.value;
-    if (!invoke || !ssid) return;
-    target.disabled = true;
+    if (!invoke || !ssid || state.saveBusy || state.targetBusy) return;
+    state.targetBusy = true;
+    syncSaveAndTargetControls();
     try {
       await invoke("set_target_ssid", { ssid });
       showToast(`后台目标已切换到 ${ssid}`, "good");
       await refreshDashboard();
     } catch (err) {
-      target.value = state.dashboard.config.wifi_ssid;
+      target.value = state.dashboard?.config?.wifi_ssid || "";
       showToast(String(err), "warn");
     } finally {
-      target.disabled = false;
+      state.targetBusy = false;
+      syncSaveAndTargetControls();
     }
   });
 
@@ -901,7 +979,11 @@
     if (!invoke) return;
     const wanted = e.target.checked;
     try {
-      await invoke("toggle_auto_connect", { enabled: wanted });
+      const updated = await invoke("toggle_auto_connect", { enabled: wanted });
+      if (updated && state.dashboard) {
+        state.dashboard.config = updated;
+        syncAutoConnectControl(updated);
+      }
       showToast(wanted ? "已开启自动连接" : "已关闭自动连接", "muted");
     } catch (err) {
       e.target.checked = !wanted;

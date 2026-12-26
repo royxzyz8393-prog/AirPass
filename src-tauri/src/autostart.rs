@@ -274,6 +274,62 @@ pub fn is_on_other_wifi(target_ssid: &str, snap: &wifi::WifiSnapshot) -> bool {
     !target.is_empty() && snap.connected && snap.ssid != target
 }
 
+/// 对目标网络认证相关字段计算摘要，避免在守护循环中长期保留密文或明文，并在凭据更新时触发单次重试。
+pub(crate) fn target_credential_revision(cfg: &Config) -> String {
+    let mut payload = String::new();
+    let push_field = |buf: &mut String, val: &str| {
+        buf.push_str(&val.len().to_string());
+        buf.push(':');
+        buf.push_str(val);
+        buf.push('|');
+    };
+    if let Some(p) = cfg.profile_for(&cfg.wifi_ssid) {
+        push_field(&mut payload, "1");
+        push_field(&mut payload, &p.username);
+        push_field(&mut payload, &p.password_enc);
+        push_field(&mut payload, &p.portal_url);
+        push_field(&mut payload, &p.service_option);
+        push_field(&mut payload, &p.custom.url);
+        push_field(&mut payload, &p.custom.method);
+        push_field(&mut payload, &p.custom.username_field);
+        push_field(&mut payload, &p.custom.password_field);
+        push_field(&mut payload, if p.portal_auth_enabled { "1" } else { "0" });
+    } else {
+        push_field(&mut payload, "0");
+    }
+    crate::protocols::sha1_hex(payload.as_bytes())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DaemonRetryState {
+    pub last_ssid: String,
+    pub last_target: String,
+    pub last_auth_revision: String,
+    pub consecutive_fails: u32,
+}
+
+impl DaemonRetryState {
+    /// 当网络/目标切换时清零失败计数；当同一网络凭据确实更新且已处于暂停状态时，仅放行一次新尝试并保留失败上限。
+    pub(crate) fn observe(&mut self, current_ssid: &str, cfg: &Config) -> bool {
+        let auth_revision = target_credential_revision(cfg);
+        let ssid_changed = current_ssid != self.last_ssid || cfg.wifi_ssid != self.last_target;
+        let creds_changed =
+            !self.last_auth_revision.is_empty() && auth_revision != self.last_auth_revision;
+        if ssid_changed || creds_changed {
+            self.last_target.clone_from(&cfg.wifi_ssid);
+            self.last_ssid = current_ssid.to_string();
+            self.last_auth_revision = auth_revision;
+            if ssid_changed {
+                self.consecutive_fails = 0;
+            } else if self.consecutive_fails >= MAX_CONSECUTIVE_FAILS {
+                self.consecutive_fails = MAX_CONSECUTIVE_FAILS.saturating_sub(1);
+            }
+            return true;
+        }
+        false
+    }
+}
+
 /// 极速轻量原生后台守护循环（`AirPass.exe --daemon`）
 ///
 /// 监听 WLAN 事件并定时检查连接状态：
@@ -312,9 +368,7 @@ pub async fn run_daemon_loop() -> i32 {
         }
     };
 
-    let mut last_ssid = String::new();
-    let mut last_target = String::new();
-    let mut consecutive_fails: u32 = 0;
+    let mut retry = DaemonRetryState::default();
     let mut next_probe_at = Instant::now();
     let mut last_heartbeat_at = Instant::now();
     let mut backoff = 8u64;
@@ -349,19 +403,16 @@ pub async fn run_daemon_loop() -> i32 {
             String::new()
         };
 
-        // 检测到 Wi-Fi 切换（例如刚从别的网络切回校园网）：重置失败计数并立即触发检测！
-        let ssid_changed = current_ssid != last_ssid || cfg.wifi_ssid != last_target;
-        if ssid_changed {
-            last_target.clone_from(&cfg.wifi_ssid);
-            last_ssid = current_ssid.clone();
-            consecutive_fails = 0;
+        // 检测到 Wi-Fi 切换，或同一网络的凭据确实更新：重置退避并立即允许重试！
+        let state_changed = retry.observe(&current_ssid, &cfg);
+        if state_changed {
             backoff = cfg.interval_offline;
             next_probe_at = Instant::now();
         }
 
         // 规则 1：连接到其它 Wi-Fi（如手机热点 / 家庭 Wi-Fi）→ 立即静默待机，不抢网、不探测、不重试！
         if is_on_other_wifi(&cfg.wifi_ssid, &snap) {
-            if ssid_changed || last_heartbeat_at.elapsed() >= Duration::from_secs(30) {
+            if state_changed || last_heartbeat_at.elapsed() >= Duration::from_secs(30) {
                 config::save_heartbeat(
                     "standby",
                     &format!("当前已连接其它网络（{}），不执行重试", snap.ssid),
@@ -394,7 +445,7 @@ pub async fn run_daemon_loop() -> i32 {
                 wait_or_event(Duration::from_secs(20)).await;
                 continue;
             };
-            if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
+            if retry.consecutive_fails >= MAX_CONSECUTIVE_FAILS {
                 config::save_heartbeat(
                     "paused",
                     "多次连接未成功，已暂停重试（切换网络后自动恢复）",
@@ -407,7 +458,7 @@ pub async fn run_daemon_loop() -> i32 {
             let result = wifi::connect_wifi(&cfg.wifi_ssid, &cfg.wifi_connect_mode, Some(network));
             next_probe_at = Instant::now() + Duration::from_secs(backoff);
             if let Err(err) = result {
-                consecutive_fails += 1;
+                retry.consecutive_fails += 1;
                 config::save_heartbeat("cooldown", &err);
                 backoff = (backoff * 2).min(cfg.interval_max);
             }
@@ -416,7 +467,7 @@ pub async fn run_daemon_loop() -> i32 {
         }
 
         // 同一网络会话失败达到上限：不再无休止重试，等网络切换或配置更新再试
-        if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
+        if retry.consecutive_fails >= MAX_CONSECUTIVE_FAILS {
             if last_heartbeat_at.elapsed() >= Duration::from_secs(30) {
                 config::save_heartbeat("paused", "当前网络连续认证未通过，已停止重试");
                 last_heartbeat_at = Instant::now();
@@ -438,7 +489,7 @@ pub async fn run_daemon_loop() -> i32 {
         config::save_heartbeat("checking", "并发检测外网连通性");
         let check = checker::check_online(&cfg, Some(4)).await;
         if check.online {
-            consecutive_fails = 0;
+            retry.consecutive_fails = 0;
             backoff = cfg.interval_offline;
             config::save_heartbeat("online", &format!("外网正常（{} ms）", check.latency_ms));
             last_heartbeat_at = Instant::now();
@@ -448,11 +499,15 @@ pub async fn run_daemon_loop() -> i32 {
         }
 
         // 仅在纯 HTTP 模式下静默认证（绝不弹出任何浏览器/认证弹窗！）
-        if cfg.portal_auth_enabled {
+        let target_portal_auth = cfg
+            .profile_for(&cfg.wifi_ssid)
+            .map(|p| p.portal_auth_enabled)
+            .unwrap_or(true);
+        if target_portal_auth {
             config::save_heartbeat("auth", "正在静默认证（无弹窗）");
             let res = auth::run_login_for_ssid(&cfg, &current_ssid, &|_, _| {}).await;
             if res.ok {
-                consecutive_fails = 0;
+                retry.consecutive_fails = 0;
                 backoff = cfg.interval_offline;
                 config::save_heartbeat("online", &res.reason);
                 last_heartbeat_at = Instant::now();
@@ -460,20 +515,20 @@ pub async fn run_daemon_loop() -> i32 {
                 continue;
             }
             if res.bad_credentials {
-                consecutive_fails = MAX_CONSECUTIVE_FAILS;
+                retry.consecutive_fails = MAX_CONSECUTIVE_FAILS;
                 config::save_heartbeat("need-user", &res.reason);
                 last_heartbeat_at = Instant::now();
                 next_probe_at = Instant::now() + Duration::from_secs(cfg.interval_max);
                 continue;
             }
-            consecutive_fails += 1;
-            let note = if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
+            retry.consecutive_fails += 1;
+            let note = if retry.consecutive_fails >= MAX_CONSECUTIVE_FAILS {
                 format!("{}（已达重试上限，暂停重试）", res.reason)
             } else {
                 res.reason
             };
             config::save_heartbeat(
-                if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
+                if retry.consecutive_fails >= MAX_CONSECUTIVE_FAILS {
                     "paused"
                 } else {
                     "cooldown"
@@ -516,5 +571,51 @@ mod tests {
         };
         assert!(is_on_other_wifi("Campus-5G", &unknown));
         assert!(!unknown.is_connected_to(""));
+    }
+
+    #[test]
+    fn credential_update_allows_one_retry_after_pause() {
+        let mut cfg = Config {
+            wifi_ssid: "Classroom".into(),
+            ..Default::default()
+        };
+        cfg.upsert_profile(
+            "Classroom",
+            config::NetworkProfile {
+                username: "initial".into(),
+                password_enc: "enc-1".into(),
+                ..Default::default()
+            },
+        );
+        let mut retry = DaemonRetryState::default();
+        assert!(retry.observe("Classroom", &cfg));
+        assert_eq!(retry.consecutive_fails, 0);
+
+        // 凭据错误后暂停
+        retry.consecutive_fails = MAX_CONSECUTIVE_FAILS;
+        // 凭据未更新时保留暂停保护
+        assert!(!retry.observe("Classroom", &cfg));
+        assert_eq!(retry.consecutive_fails, MAX_CONSECUTIVE_FAILS);
+
+        // 同一网络凭据确实更新后仅放行一次尝试
+        cfg.upsert_profile(
+            "Classroom",
+            config::NetworkProfile {
+                username: "updated".into(),
+                password_enc: "enc-2".into(),
+                ..Default::default()
+            },
+        );
+        assert!(retry.observe("Classroom", &cfg));
+        assert_eq!(retry.consecutive_fails, MAX_CONSECUTIVE_FAILS - 1);
+
+        // 再次失败则重新暂停，继续不改凭据不会再试
+        retry.consecutive_fails += 1;
+        assert_eq!(retry.consecutive_fails, MAX_CONSECUTIVE_FAILS);
+        assert!(!retry.observe("Classroom", &cfg));
+
+        // 切换网络后清零失败计数
+        assert!(retry.observe("Office", &cfg));
+        assert_eq!(retry.consecutive_fails, 0);
     }
 }

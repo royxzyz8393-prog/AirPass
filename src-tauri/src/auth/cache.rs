@@ -111,9 +111,11 @@ pub fn record_result(ok: bool, summary: &str, strategy: &str, protocol: &str, ss
     }
     config::save_state(&state);
     if ok && !ssid.is_empty() && !protocol.is_empty() {
-        if let Ok(mut cfg) = Config::load() {
+        let _ = config::with_config_lock(|| {
+            let mut cfg = Config::load()?;
             cfg.save_detected_protocol(ssid, protocol);
-        }
+            Ok(())
+        });
     }
     config::append_log(
         if ok { "INFO" } else { "WARN" },

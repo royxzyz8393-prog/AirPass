@@ -3,8 +3,8 @@
 use super::cache::{record_result, try_cached_protocol};
 use super::generic_form::try_generic_form;
 use super::{
-    detect_protocol_label, extract_title, fetch_portal, host_allowed, AuthResult, PortalPage,
-    ProbeResult,
+    detect_protocol_label, extract_title, fetch_portal, host_allowed, is_auth_http_status_error,
+    AuthResult, PortalPage, ProbeResult,
 };
 use crate::checker::{build_http_client, check_online};
 use crate::config::{self, Config, NetworkProfile};
@@ -101,10 +101,24 @@ async fn try_custom_login(
                 password.to_string(),
             );
         }
-        let req = if active_profile.custom.method.eq_ignore_ascii_case("GET") {
-            c.get(&active_profile.custom.url).query(&form)
-        } else {
-            c.post(&active_profile.custom.url).form(&form)
+        let method = active_profile.custom.method.trim().to_ascii_uppercase();
+        let req = match method.as_str() {
+            "GET" => c.get(&active_profile.custom.url).query(&form),
+            "" | "POST" => c.post(&active_profile.custom.url).form(&form),
+            _ => {
+                return Some(AuthResult {
+                    ok: false,
+                    status: "unsupported".into(),
+                    label: "不支持的请求方式".into(),
+                    severity: "warn".into(),
+                    reason: format!("自定义认证接口仅支持 GET 或 POST（当前为 {method}）。"),
+                    advice: "请在配置文件中将 custom.method 设为 POST 或 GET。".into(),
+                    strategy: "custom".into(),
+                    protocol: "自定义接口".into(),
+                    portal_url: portal_url.into(),
+                    bad_credentials: false,
+                });
+            }
         };
         if req.send().await.is_ok() && check_online(cfg, Some(4)).await.online {
             record_result(true, "自定义接口认证成功", "custom", "自定义接口", ssid);
@@ -184,6 +198,17 @@ pub async fn probe_portal_for_ssid(cfg: &Config, ssid: &str) -> ProbeResult {
                 title,
             }
         }
+        Err(e) if is_auth_http_status_error(&e) => ProbeResult {
+            ok: false,
+            state: "manual-required".into(),
+            label: "需要手动认证".into(),
+            severity: "warn".into(),
+            detail: format!("{candidate}：{e}"),
+            advice: "认证页返回特殊状态码，未自动提交账号；可打开认证页手动完成登录。".into(),
+            url: candidate,
+            portal_type: String::new(),
+            title: String::new(),
+        },
         Err(e) => ProbeResult {
             ok: false,
             state: "unknown".into(),
@@ -250,7 +275,7 @@ async fn run_login_inner(
     let portal_auth_enabled = profile
         .as_ref()
         .map(|p| p.portal_auth_enabled)
-        .unwrap_or(cfg.portal_auth_enabled);
+        .unwrap_or(true);
 
     if !portal_auth_enabled {
         return AuthResult {
@@ -322,12 +347,58 @@ async fn run_login_inner(
         return res;
     }
 
+    // 1) 显式配置的自定义接口独立于页面预读，避免只接受 POST 的接口被 GET 405 拦截
+    if let Some(active_profile) = profile
+        .as_ref()
+        .filter(|p| p.is_configured() && p.custom.enabled && !p.custom.url.is_empty())
+    {
+        if !wifi::snapshot().is_connected_to(ssid) {
+            return network_changed();
+        }
+        let password = match crypto::unprotect(&active_profile.password_enc) {
+            Ok(p) => p,
+            Err(e) => {
+                return AuthResult {
+                    ok: false,
+                    status: "unsupported".into(),
+                    label: "密码无法解密".into(),
+                    severity: "bad".into(),
+                    reason: e,
+                    advice: "请在「设置」中重新输入密码并保存。".into(),
+                    strategy: String::new(),
+                    protocol: "自定义接口".into(),
+                    portal_url,
+                    bad_credentials: false,
+                };
+            }
+        };
+        if let Some(res) =
+            try_custom_login(cfg, active_profile, &portal_url, &password, ssid, emit).await
+        {
+            return res;
+        }
+    }
+
     let PortalPage {
         url: portal_url,
         html: page_html,
         client,
     } = match fetch_portal(cfg, &portal_url, |_| {}).await {
         Ok(page) => page,
+        Err(reason) if is_auth_http_status_error(&reason) => {
+            return AuthResult {
+                ok: false,
+                status: "manual-required".into(),
+                label: "需要手动认证".into(),
+                severity: "warn".into(),
+                reason: format!("{reason}，为安全起见未自动提交账号。"),
+                advice: "请点击「打开认证页」在浏览器或内置窗口中手动登录。".into(),
+                strategy: String::new(),
+                protocol: String::new(),
+                portal_url,
+                bad_credentials: false,
+            };
+        }
         Err(reason) => {
             return AuthResult {
                 ok: false,
@@ -409,13 +480,6 @@ async fn run_login_inner(
             };
         }
     };
-
-    // 1) 自定义接口
-    if let Some(res) =
-        try_custom_login(cfg, &active_profile, &portal_url, &password, ssid, emit).await
-    {
-        return res;
-    }
 
     // 2) 深澜 Srun 3K/4K
     if protocols::srun::looks_like_srun(&portal_url, &page_html) {

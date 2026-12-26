@@ -13,7 +13,7 @@ pub use adapter::snapshot;
 pub use events::spawn_wlan_watcher;
 pub use profile::{
     build_wlan_profile_xml, connect_wifi, connect_wifi_with_key, disconnect_wifi, forget_wifi,
-    rewrite_profile_connection_mode, set_profile_auto_connect,
+    is_connected_profile_not_saved, rewrite_profile_connection_mode, set_profile_auto_connect,
 };
 pub use scan::{scan_networks, scan_networks_with_mode};
 

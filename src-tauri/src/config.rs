@@ -6,7 +6,18 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+/// 串行化配置文件的“读取-修改-保存”周期，避免并发命令用旧副本覆盖新目标。
+pub fn with_config_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _guard = CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CONFIG_SCHEMA_VERSION: u32 = 3;
@@ -763,6 +774,73 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), original);
         fs::remove_file(path).unwrap();
         fs::remove_file(backup).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn with_config_lock_preserves_target_and_both_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "airpass-lock-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut initial = Config {
+            wifi_ssid: "Classroom".into(),
+            username: "student".into(),
+            password_enc: "old".into(),
+            ..Default::default()
+        };
+        initial.upsert_profile(
+            "Library",
+            NetworkProfile {
+                username: "reader".into(),
+                password_enc: "lib".into(),
+                ..Default::default()
+            },
+        );
+        initial.save_to(&path).unwrap();
+
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let h1 = std::thread::spawn(move || {
+            // 模拟异步加密先完成，再持锁读取最新配置更新 Classroom 密码
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            with_config_lock(|| {
+                let mut cfg = Config::load_from(&p1)?;
+                let mut prof = cfg.profile_for("Classroom").unwrap();
+                prof.password_enc = "new".into();
+                cfg.upsert_profile("Classroom", prof);
+                if cfg.wifi_ssid == "Classroom" {
+                    cfg.select_target("Classroom")?;
+                }
+                cfg.save_to(&p1)?;
+                Ok(())
+            })
+            .unwrap();
+        });
+        let h2 = std::thread::spawn(move || {
+            with_config_lock(|| {
+                let mut cfg = Config::load_from(&p2)?;
+                cfg.select_target("Library")?;
+                cfg.save_to(&p2)?;
+                Ok(())
+            })
+            .unwrap();
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        let final_cfg = Config::load_from(&path).unwrap();
+        assert_eq!(final_cfg.wifi_ssid, "Library");
+        assert_eq!(
+            final_cfg.profile_for("Classroom").unwrap().password_enc,
+            "new"
+        );
+        assert_eq!(final_cfg.profile_for("Library").unwrap().username, "reader");
+        let _ = fs::remove_file(path.with_extension("json.bak"));
+        fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 

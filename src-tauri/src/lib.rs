@@ -116,7 +116,7 @@ fn to_ui_config(cfg: &Config) -> UiConfig {
         version: config::APP_VERSION.into(),
         wifi_ssid: cfg.wifi_ssid.clone(),
         wifi_connect_mode: connect_mode,
-        auto_enabled: cfg.auto_enabled && cfg.is_configured(),
+        auto_enabled: cfg.auto_enabled,
         portal_auth_enabled,
         autofill_click: cfg.autofill_click,
         browser_fallback: cfg.browser_fallback,
@@ -357,7 +357,8 @@ async fn connect_wifi_network(
     let cfg = Config::load()?;
     emit_log(&app, &format!("正在连接 {target}…"), "muted");
 
-    tokio::task::spawn_blocking(move || {
+    let target_for_join = target.clone();
+    let connect_warning = match tokio::task::spawn_blocking(move || {
         let passphrase = request.passphrase.map(zeroize::Zeroizing::new);
         wifi::connect_wifi_with_key(
             &request.ssid,
@@ -369,16 +370,45 @@ async fn connect_wifi_network(
         )
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?
+    {
+        Ok(_) => None,
+        Err(err) if wifi::is_connected_profile_not_saved(&err) => {
+            let snap = tokio::task::spawn_blocking(wifi::snapshot)
+                .await
+                .map_err(|e| e.to_string())?;
+            if snap.is_connected_to(&target_for_join) {
+                emit_log(&app, &err, "warn");
+                Some(err)
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
 
     let check = checker::check_online(&cfg, Some(4)).await;
     if check.online {
+        let (severity, reason) = match connect_warning {
+            Some(warn) => (
+                "warn".into(),
+                format!("{warn}；当前已在线（{} ms）", check.latency_ms),
+            ),
+            None => (
+                "good".into(),
+                format!("已连接 {target}（{} ms）", check.latency_ms),
+            ),
+        };
         return Ok(auth::AuthResult {
             ok: true,
             status: "already-online".into(),
-            label: "已连接".into(),
-            severity: "good".into(),
-            reason: format!("已连接 {target}（{} ms）", check.latency_ms),
+            label: if severity == "warn" {
+                "已连接（未保存配置）".into()
+            } else {
+                "已连接".into()
+            },
+            severity,
+            reason,
             advice: String::new(),
             strategy: "wifi-direct".into(),
             protocol: String::new(),
@@ -388,17 +418,33 @@ async fn connect_wifi_network(
     }
 
     if check.kind == "redirect" || check.kind == "hijack" || cfg.profile_for(&target).is_some() {
-        let res =
+        let mut res =
             auth::run_login_for_ssid(&cfg, &target, &|text, lvl| emit_log(&app, text, lvl)).await;
+        if let Some(warn) = connect_warning {
+            if !res.reason.contains(&warn) {
+                res.reason = if res.reason.is_empty() {
+                    warn
+                } else {
+                    format!("{}；{warn}", res.reason)
+                };
+            }
+            if res.severity == "good" {
+                res.severity = "warn".into();
+            }
+        }
         return Ok(res);
     }
 
+    let (label, reason) = match connect_warning {
+        Some(warn) => ("已连接（未保存配置）".into(), warn),
+        None => ("已连接 Wi-Fi".into(), format!("已连接 {target}")),
+    };
     Ok(auth::AuthResult {
         ok: true,
         status: "wifi-connected".into(),
-        label: "已连接 Wi-Fi".into(),
+        label,
         severity: "warn".into(),
-        reason: format!("已连接 {target}"),
+        reason,
         advice: String::new(),
         strategy: "wifi-direct".into(),
         protocol: String::new(),
@@ -471,73 +517,88 @@ async fn connect_and_login(app: AppHandle, ssid: String) -> Result<auth::AuthRes
 
 #[tauri::command]
 async fn set_target_ssid(ssid: String) -> Result<UiConfig, String> {
-    let mut cfg = Config::load()?;
-    cfg.select_target(ssid.trim())?;
-    cfg.save()?;
-    Ok(to_ui_config(&cfg))
+    config::with_config_lock(|| {
+        let mut cfg = Config::load()?;
+        cfg.select_target(ssid.trim())?;
+        cfg.save()?;
+        Ok(to_ui_config(&cfg))
+    })
 }
 
 #[tauri::command]
 async fn toggle_auto_connect(enabled: bool) -> Result<UiConfig, String> {
-    let mut cfg = Config::load()?;
-    if enabled && !cfg.is_configured() {
-        return Err("请先为后台目标网络配置账号与密码。".into());
-    }
-    cfg.auto_enabled = enabled;
-    cfg.save()?;
-    if enabled {
+    let (ui, should_start) = config::with_config_lock(|| {
+        let mut cfg = Config::load()?;
+        if enabled && !cfg.is_configured() {
+            return Err("请先为后台目标网络配置账号与密码。".into());
+        }
+        cfg.auto_enabled = enabled;
+        cfg.save()?;
+        Ok((to_ui_config(&cfg), enabled))
+    })?;
+    if should_start {
         let _ = autostart::start_daemon();
     }
-    Ok(to_ui_config(&cfg))
+    Ok(ui)
 }
 
 #[tauri::command]
 async fn save_settings(payload: SaveSettingsPayload) -> Result<UiConfig, String> {
-    let mut cfg = Config::load()?;
-    let ssid = payload.wifi_ssid.trim();
+    let ssid = payload.wifi_ssid.trim().to_string();
     if ssid.is_empty() {
         return Err("请先选择或输入网络名称。".into());
     }
-    let connect_mode = if payload.wifi_connect_mode == "saved" {
-        "saved".to_string()
+    let password_enc = if !payload.password.is_empty() {
+        let pw = zeroize::Zeroizing::new(payload.password);
+        Some(
+            tokio::task::spawn_blocking(move || crypto::protect(&pw))
+                .await
+                .map_err(|e| e.to_string())??,
+        )
     } else {
-        "open".to_string()
+        None
     };
 
-    let mut profile = cfg.profile_for(ssid).unwrap_or_default();
-    if !payload.password.is_empty() {
-        let pw = zeroize::Zeroizing::new(payload.password);
-        profile.password_enc = tokio::task::spawn_blocking(move || crypto::protect(&pw))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
-    profile.portal_url = payload.portal_url;
-    profile.username = payload.username;
-    profile.service_option = payload.service_option;
-    profile.connect_mode = connect_mode;
-    profile.portal_auth_enabled = payload.portal_auth_enabled;
-    profile.custom.url = payload.custom_url.trim().to_string();
-    profile.custom.username_field = payload.custom_user.trim().to_string();
-    profile.custom.password_field = payload.custom_password.trim().to_string();
-    profile.custom.enabled = !profile.custom.url.is_empty();
-    cfg.upsert_profile(ssid, profile);
+    config::with_config_lock(|| {
+        let mut cfg = Config::load()?;
+        let connect_mode = if payload.wifi_connect_mode == "saved" {
+            "saved".to_string()
+        } else {
+            "open".to_string()
+        };
 
-    if cfg.wifi_ssid.is_empty() || ssid == cfg.wifi_ssid {
-        cfg.select_target(ssid)?;
-        cfg.browser_fallback = payload.browser_fallback;
-        cfg.autofill_click = payload.autofill_click;
-        cfg.user_selector = payload.user_selector.trim().to_string();
-        cfg.password_selector = payload.password_selector.trim().to_string();
-        cfg.submit_selector = payload.submit_selector.trim().to_string();
-    }
+        let mut profile = cfg.profile_for(&ssid).unwrap_or_default();
+        if let Some(enc) = password_enc {
+            profile.password_enc = enc;
+        }
+        profile.portal_url = payload.portal_url;
+        profile.username = payload.username;
+        profile.service_option = payload.service_option;
+        profile.connect_mode = connect_mode;
+        profile.portal_auth_enabled = payload.portal_auth_enabled;
+        profile.custom.url = payload.custom_url.trim().to_string();
+        profile.custom.username_field = payload.custom_user.trim().to_string();
+        profile.custom.password_field = payload.custom_password.trim().to_string();
+        profile.custom.enabled = !profile.custom.url.is_empty();
+        cfg.upsert_profile(&ssid, profile);
 
-    if payload.enable_auto {
-        cfg.auto_enabled = true;
-    }
-    cfg.normalize();
-    cfg.save()?;
+        if cfg.wifi_ssid.is_empty() || ssid == cfg.wifi_ssid {
+            cfg.select_target(&ssid)?;
+            cfg.browser_fallback = payload.browser_fallback;
+            cfg.autofill_click = payload.autofill_click;
+            cfg.user_selector = payload.user_selector.trim().to_string();
+            cfg.password_selector = payload.password_selector.trim().to_string();
+            cfg.submit_selector = payload.submit_selector.trim().to_string();
+        }
 
-    Ok(to_ui_config(&cfg))
+        if payload.enable_auto {
+            cfg.auto_enabled = true;
+        }
+        cfg.normalize();
+        cfg.save()?;
+
+        Ok(to_ui_config(&cfg))
+    })
 }
 
 #[tauri::command]
