@@ -9,11 +9,11 @@
 ## 核心特性
 
 - **系统托盘秒呼出**：左键托盘图标瞬间显隐窗口，右键支持「显示 / 断开 Wi-Fi / 退出」，托盘悬停实时展示当前网络名称。
-- **纯原生 Win32 Wi-Fi 管理（零子进程、零轮询）**：
-  - `WlanScan` 硬件级主动扫描（完整支持中文 SSID）、`WlanConnect` 纯原生直连、`WlanRegisterNotification` 0 ms 实时事件推送。
-  - 陌生加密 Wi-Fi 弹出 macOS 风格磨砂密码框（支持 WPA / WPA2 / WPA3，`WlanSetProfile` 内存直写、密码不落盘，支持隐藏网络加入、一键断开、忽略与单网络「自动连接」开关）。
+- **原生 Win32 Wi-Fi 管理**
+  - 通过 `WlanRegisterNotification` 监听无线事件。窗口可见时每 60 秒刷新状态，概览页每 30 秒主动扫描。扫描到的中文 SSID 按原始字节写入 Windows 配置。
+  - 支持 WPA / WPA2 / WPA3、隐藏网络、断开、忽略和按网络设置自动连接。新密钥先通过 `WlanConnect` 临时配置尝试连接，确认关联后由 Windows 加密保存。不会因连接超时删除已有配置，也不会自动覆盖同名配置。
   - Win32 `GetAdaptersInfo` 毫秒级获取当前 IPv4 地址与默认网关（点击顶部主卡片展开并一键复制 IP）。
-- **多协议 Captive Portal 静默认证 + 协议命中缓存 + 兜底排障**：全程纯 HTTP 静默完成、不弹认证网页窗口，已命中的 SSID 下次跳过指纹探测直打接口；若遇验证码、滑块或未适配门户，支持一键在系统浏览器或内置窗口打开认证页，并可导出自动脱敏（抹除账号、密码、Cookie、Token）的诊断信息以便排查与适配：
+- **多协议 Captive Portal 静默认证和诊断**。按 SSID 缓存已成功使用的协议。遇到验证码、滑块或未适配门户时，可手动在浏览器或内置窗口打开认证页。诊断导出记录探测结果、跳转链和表单结构，不包含网页源码。分享前请预览并检查网址和其他个人信息。
   - **深澜 Srun 3K / 4K**（`get_challenge` + `xencode` + 自定义 Base64 + HMAC-MD5 + SHA-1）
   - **锐捷 Ruijie ePortal**（支持 `pageInfo` 动态 RSA 加密）
   - **Dr.COM / 哆点**（支持双层 AES 与明文策略集）
@@ -23,20 +23,21 @@
   - **公共 Wi-Fi 免密放行**（酒店 / 机场 / 咖啡厅同意条款页，严格同源校验且绝不提交用户密码）
   - **通用 HTML 表单与自定义接口**
 - **安全与隐私加固**：
-  - 按 Wi-Fi 名称（SSID）独立隔离凭据，连接其它网络绝不泄露已有账号密码。
+  - 按 Wi-Fi 名称（SSID）选取门户账号。连接失败、SSID 为空或切换到未配置的网络时，不使用其他档案的账号。
   - 密码通过 Windows DPAPI（`CRYPTPROTECT_UI_FORBIDDEN`）绑定本机用户加密存储，明文输入与 DPAPI 输出缓冲统一使用 `zeroize` / `Zeroizing` 安全清零。
   - 默认强制 TLS 证书校验（仅支持显式白名单 `tls_insecure_hosts`），Tauri WebView 采用无 `unsafe-inline` 严格 CSP。
 - **零打扰体验**：默认手动连接、不开机自启；开启后台守护时采用事件驱动休眠，连接其它网络自动静默待机、不抢网、不死循环重试。
 
 ## 快速使用（Windows 10 / 11）
 
-1. 前往本仓库 [Releases](../../releases) 下载最新的 `AirPass-*-win64.zip` 并解压。
+1. 从 [Releases](../../releases) 下载 `AirPass-*-win64.zip` 和同一版本的 `SHA256SUMS.txt`。用 PowerShell 的 `Get-FileHash .\AirPass-*-win64.zip` 核对 SHA-256，匹配后解压。
 2. 双击 `AirPass.exe` 运行，或双击 `创建桌面快捷方式.bat` 在桌面生成图标。
-3. 首次运行若出现 Windows SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可。
+3. 在设置中为各 Wi-Fi 分别保存账号。第一个保存的网络默认为后台目标，新增档案不会切换目标。可在「后台目标网络」中切换，后台一次只管理一个网络。
+4. 如果读取配置失败，请先保留数据目录中的 `config.json` 和 `config.json.bak`。确认备份有效后，可退出应用与后台守护，用备份恢复主配置。
 
 ## 从源码构建
 
-前置环境：Windows 10/11、Rust（MSVC 或 GNU 工具链）、系统自带 Microsoft Edge WebView2 运行时。
+需要 Windows 10/11、Rust 和 Microsoft Edge WebView2 运行时。建议使用与 CI 一致的 MSVC 工具链。部分 WinLibs GNU 工具链会注入额外的默认清单，引起 `.rsrc merge failure` 链接警告。
 
 ```bat
 scripts\build.bat
@@ -46,11 +47,12 @@ scripts\build.bat
 
 ```bash
 cd src-tauri
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
+python ../scripts/probe_checks.py target/release/airpass.exe
 ```
 
-推送 `v*` 标签将自动触发 GitHub Actions 云端测试、编译打包并发布 Release 与 `SHA256SUMS.txt`。
+最后一行用 Python 3 标准库和本地 HTTP 服务验证 8 个联网场景，无需校园账号。推送新的 `v*` 标签后，GitHub Actions 会运行测试、编译打包并核对版本及标签指向，再发布 ZIP 和配套的 `SHA256SUMS.txt`。请勿移动已发布的标签。
 
 ## 开源许可
 

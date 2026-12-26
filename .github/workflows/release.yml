@@ -8,6 +8,10 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 permissions:
   contents: write
 
@@ -20,25 +24,44 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
 
+      - name: Check frontend syntax
+        run: node --check src/app.js && node --check src/theme-init.js
+
+      - name: Check Rust formatting and lint
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings
+
       - name: Run Rust unit tests
         working-directory: src-tauri
-        run: cargo test -- --nocapture
+        run: cargo test --locked
 
       - name: Build release binary
         working-directory: src-tauri
-        run: cargo build --release
+        run: cargo build --release --locked
+
+      - name: Test connectivity decisions with local HTTP responses
+        run: python scripts/probe_checks.py src-tauri/target/release/airpass.exe
 
       - name: Package portable AirPass zip
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
           $ver = $tag.TrimStart("v")
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $cargo = cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | ConvertFrom-Json
+            $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+            if ($tag -cne "v$($cargo.packages[0].version)" -or $ver -cne $tauri.version) {
+              throw "Tag, Cargo and Tauri versions must match"
+            }
+          }
           $outDir = "dist\AirPass"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           Copy-Item "src-tauri\target\release\airpass.exe" "$outDir\AirPass.exe" -Force
@@ -53,11 +76,17 @@ jobs:
           "$sha  AirPass-$ver-win64.zip" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
           Write-Output "Built $zipPath ($sha)"
 
-      - name: Upload Release assets on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/AirPass-*-win64.zip
-            dist/SHA256SUMS.txt
+      - name: Publish a new release for the tested tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $refs = git ls-remote --exit-code origin "refs/tags/$tag" "refs/tags/$tag^{}"
+          if ($LASTEXITCODE -ne 0 -or ($refs -split '\s+') -cnotcontains (git rev-parse HEAD)) {
+            throw "Remote tag no longer points to the tested commit"
+          }
+          $zip = Get-Item "dist/AirPass-*-win64.zip"
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/$tag/SHA256SUMS.txt"
+          gh release create $tag $zip.FullName dist/SHA256SUMS.txt --verify-tag --title "AirPass $tag" --generate-notes --notes "Windows x64 · [SHA-256 校验文件]($url)"
