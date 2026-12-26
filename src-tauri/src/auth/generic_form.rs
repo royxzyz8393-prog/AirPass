@@ -120,7 +120,10 @@ pub(super) async fn try_generic_form(
             .map(|s| s.to_uppercase())
             .unwrap_or_else(|| "POST".into());
 
-        emit(&format!("正在提交通用 HTML 表单（{method} {target_url}）…"), "muted");
+        emit(
+            &format!("正在提交通用 HTML 表单（{method} {target_url}）…"),
+            "muted",
+        );
         let req = if method == "GET" {
             client.get(&target_url).query(&fields)
         } else {

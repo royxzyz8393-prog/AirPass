@@ -42,8 +42,7 @@ fn collect_available(
             let n_count = (*net_list).dwNumberOfItems as usize;
             let items = std::slice::from_raw_parts((*net_list).Network.as_ptr(), n_count);
             for item in items {
-                let len = (item.dot11Ssid.uSSIDLength as usize)
-                    .min(item.dot11Ssid.ucSSID.len());
+                let len = (item.dot11Ssid.uSSIDLength as usize).min(item.dot11Ssid.ucSSID.len());
                 if len == 0 {
                     continue;
                 }
@@ -81,7 +80,11 @@ fn collect_available(
                 let label = format!(
                     "信号 {}% · {}",
                     signal,
-                    if secured { "加密网络" } else { "开放网络" }
+                    if secured {
+                        "加密网络"
+                    } else {
+                        "开放网络"
+                    }
                 );
 
                 if let Some(existing) = best.get_mut(&ssid) {
@@ -238,7 +241,13 @@ mod tests {
             res.networks
                 .iter()
                 .take(5)
-                .map(|n| (&n.ssid, n.signal, n.has_profile, n.auto_connect, &n.auth_type))
+                .map(|n| (
+                    &n.ssid,
+                    n.signal,
+                    n.has_profile,
+                    n.auto_connect,
+                    &n.auth_type
+                ))
                 .collect::<Vec<_>>()
         );
     }

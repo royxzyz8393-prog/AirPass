@@ -287,7 +287,10 @@ pub async fn run_daemon_loop() -> i32 {
         None => return 0,
     };
 
-    config::append_log("INFO", "AirPass 原生后台守护已启动（事件驱动 · 静默无弹窗模式）");
+    config::append_log(
+        "INFO",
+        "AirPass 原生后台守护已启动（事件驱动 · 静默无弹窗模式）",
+    );
     config::save_heartbeat("starting", "正在初始化");
 
     // 绑定 Win32 WlanRegisterNotification，Wi-Fi 切换时 0ms 唤醒，待机零轮询 CPU
@@ -370,7 +373,12 @@ pub async fn run_daemon_loop() -> i32 {
         // 规则 2：未连接 Wi-Fi 且设置了目标网络 → 仅当目标网络在附近时才尝试连接
         if !cfg.wifi_ssid.is_empty() && !snap.connected {
             if Instant::now() < next_probe_at {
-                wait_or_event(next_probe_at.saturating_duration_since(Instant::now()).min(Duration::from_secs(20))).await;
+                wait_or_event(
+                    next_probe_at
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(20)),
+                )
+                .await;
                 continue;
             }
             let scan = wifi::scan_networks();
@@ -390,7 +398,10 @@ pub async fn run_daemon_loop() -> i32 {
                 let _ = wifi::connect_wifi(&cfg.wifi_ssid, &cfg.wifi_connect_mode);
                 wait_or_event(Duration::from_millis(2000)).await;
             } else {
-                config::save_heartbeat("paused", "多次连接未成功，已暂停重试（切换网络后自动恢复）");
+                config::save_heartbeat(
+                    "paused",
+                    "多次连接未成功，已暂停重试（切换网络后自动恢复）",
+                );
                 next_probe_at = Instant::now() + Duration::from_secs(cfg.interval_max);
                 wait_or_event(Duration::from_secs(30)).await;
                 continue;
@@ -455,7 +466,11 @@ pub async fn run_daemon_loop() -> i32 {
                 res.reason
             };
             config::save_heartbeat(
-                if consecutive_fails >= MAX_CONSECUTIVE_FAILS { "paused" } else { "cooldown" },
+                if consecutive_fails >= MAX_CONSECUTIVE_FAILS {
+                    "paused"
+                } else {
+                    "cooldown"
+                },
                 &note,
             );
             last_heartbeat_at = Instant::now();

@@ -112,7 +112,11 @@ fn bytes_to_u32_le(data: &[u8], append_len: bool) -> Vec<u32> {
 fn parse_jsonp(text: &str) -> Value {
     let t = text.trim();
     let body = if let (Some(o), Some(c)) = (t.find('('), t.rfind(')')) {
-        if c > o { &t[o + 1..c] } else { t }
+        if c > o {
+            &t[o + 1..c]
+        } else {
+            t
+        }
     } else {
         t
     };
@@ -162,7 +166,8 @@ pub async fn authenticate(
         parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
     let ac_id = extract_ac_id(portal_url, page_html);
-    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url)) {
+    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url))
+    {
         Ok(c) => c,
         Err(e) => {
             return ProtocolOutcome {
@@ -175,13 +180,20 @@ pub async fn authenticate(
         }
     };
 
-    let cb = format!("jQuery11240{}", rand::thread_rng().gen_range(100000..999999));
+    let cb = format!(
+        "jQuery11240{}",
+        rand::thread_rng().gen_range(100000..999999)
+    );
     let challenge_url = format!("{origin}/cgi-bin/get_challenge");
     emit("深澜 Srun：正在获取 challenge 令牌…", "muted");
 
     let ch_resp = match client
         .get(&challenge_url)
-        .query(&[("callback", cb.as_str()), ("username", username), ("ip", "")])
+        .query(&[
+            ("callback", cb.as_str()),
+            ("username", username),
+            ("ip", ""),
+        ])
         .send()
         .await
     {
@@ -198,8 +210,16 @@ pub async fn authenticate(
     };
 
     let ch_json = parse_jsonp(&ch_resp.text().await.unwrap_or_default());
-    let token = ch_json.get("challenge").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let ip = ch_json.get("client_ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let token = ch_json
+        .get("challenge")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ip = ch_json
+        .get("client_ip")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     if token.is_empty() {
         return ProtocolOutcome {
@@ -281,7 +301,11 @@ pub async fn authenticate(
                 ok: true,
                 protocol: "Srun".into(),
                 strategy: "srun:4k".into(),
-                reason: if err_msg.is_empty() { "深澜认证成功".into() } else { err_msg },
+                reason: if err_msg.is_empty() {
+                    "深澜认证成功".into()
+                } else {
+                    err_msg
+                },
                 bad_credentials: false,
             };
         }

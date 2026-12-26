@@ -62,7 +62,11 @@ async fn try_custom_login(
     if !active_profile.custom.enabled || active_profile.custom.url.is_empty() {
         return None;
     }
-    if !host_allowed(&active_profile.custom.url, portal_url, &cfg.trusted_auth_hosts) {
+    if !host_allowed(
+        &active_profile.custom.url,
+        portal_url,
+        &cfg.trusted_auth_hosts,
+    ) {
         return Some(AuthResult {
             ok: false,
             status: "refused-target".into(),
@@ -224,10 +228,7 @@ pub async fn probe_portal_for_ssid(cfg: &Config, ssid: &str) -> ProbeResult {
     }
 }
 
-pub async fn run_login(
-    cfg: &Config,
-    emit: &(dyn Fn(&str, &str) + Send + Sync),
-) -> AuthResult {
+pub async fn run_login(cfg: &Config, emit: &(dyn Fn(&str, &str) + Send + Sync)) -> AuthResult {
     let snap = wifi::snapshot();
     let ssid = if snap.connected && !snap.ssid.is_empty() {
         snap.ssid
@@ -252,9 +253,7 @@ pub async fn run_login_for_ssid(
 
     let result = run_login_inner(cfg, ssid, &traced_emit).await;
 
-    let steps = trace_steps
-        .into_inner()
-        .unwrap_or_default();
+    let steps = trace_steps.into_inner().unwrap_or_default();
     diagnostics::record_auth_trace(
         cfg,
         result.ok,
@@ -297,7 +296,10 @@ async fn run_login_inner(
     emit("正在并发检测外网连通性与认证门户…", "muted");
     let check = check_online(cfg, Some(4)).await;
     if check.online {
-        emit(&format!("网络已经在线（延迟 {} ms）。", check.latency_ms), "good");
+        emit(
+            &format!("网络已经在线（延迟 {} ms）。", check.latency_ms),
+            "good",
+        );
         return AuthResult {
             ok: true,
             status: "already-online".into(),
@@ -613,7 +615,8 @@ async fn run_login_inner(
         status: "unsupported".into(),
         label: "需要手动认证".into(),
         severity: "warn".into(),
-        reason: "当前认证页面暂未匹配自动直连策略，可一键打开认证页手动登录或导出脱敏诊断信息。".into(),
+        reason: "当前认证页面暂未匹配自动直连策略，可一键打开认证页手动登录或导出脱敏诊断信息。"
+            .into(),
         advice: String::new(),
         strategy: String::new(),
         protocol: detected.into(),

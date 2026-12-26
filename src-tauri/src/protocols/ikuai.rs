@@ -5,12 +5,7 @@ use crate::config::Config;
 use crate::protocols::ProtocolOutcome;
 use std::collections::HashMap;
 
-const IKUAI_MARKERS: &[&str] = &[
-    "webauth-up",
-    "ikuai",
-    "ik_auth",
-    "爱快",
-];
+const IKUAI_MARKERS: &[&str] = &["webauth-up", "ikuai", "ik_auth", "爱快"];
 
 pub fn looks_like_ikuai(portal_url: &str, html: &str) -> bool {
     let low_u = portal_url.to_lowercase();
@@ -46,7 +41,8 @@ pub async fn authenticate(
         parsed.host_str().unwrap_or(""),
         parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
-    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url)) {
+    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url))
+    {
         Ok(c) => c,
         Err(e) => {
             return ProtocolOutcome {

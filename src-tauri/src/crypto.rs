@@ -137,13 +137,11 @@ pub fn unprotect(ciphertext_b64: &str) -> Result<Zeroizing<String>, String> {
             LocalFree(desc_ptr as _);
         }
         let bytes = std::mem::take(&mut *owned);
-        String::from_utf8(bytes)
-            .map(Zeroizing::new)
-            .map_err(|err| {
-                let mut invalid = err.into_bytes();
-                invalid.zeroize();
-                "解密结果不是合法 UTF-8".to_string()
-            })
+        String::from_utf8(bytes).map(Zeroizing::new).map_err(|err| {
+            let mut invalid = err.into_bytes();
+            invalid.zeroize();
+            "解密结果不是合法 UTF-8".to_string()
+        })
     };
     result
 }

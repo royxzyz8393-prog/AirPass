@@ -31,13 +31,8 @@ const CREDENTIAL_HINTS: &[&str] = &[
     "invalid account",
 ];
 
-const ALREADY_ONLINE_HINTS: &[&str] = &[
-    "已经在线",
-    "已在线",
-    "当前在线",
-    "无需重复登录",
-    "已经登录",
-];
+const ALREADY_ONLINE_HINTS: &[&str] =
+    &["已经在线", "已在线", "当前在线", "无需重复登录", "已经登录"];
 
 const DRCOM_MARKERS: &[&str] = &[
     "dr.comwebloginid",
@@ -85,7 +80,8 @@ fn parse_jsonp(text: &str) -> Value {
     } else {
         trimmed
     };
-    serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({ "_raw": &trimmed[..trimmed.len().min(200)] }))
+    serde_json::from_str(body)
+        .unwrap_or_else(|_| serde_json::json!({ "_raw": &trimmed[..trimmed.len().min(200)] }))
 }
 
 fn local_ip_for(host: &str) -> String {
@@ -147,12 +143,20 @@ impl DrcomContext {
         if self.account_prefix == 0 {
             return acct;
         }
-        let prefix = if self.terminal_type == 2 { ",1," } else { ",0," };
+        let prefix = if self.terminal_type == 2 {
+            ",1,"
+        } else {
+            ",0,"
+        };
         format!("{prefix}{acct}")
     }
 
     fn login_t(&self) -> &'static str {
-        if self.terminal_type == 2 { "4" } else { "0" }
+        if self.terminal_type == 2 {
+            "4"
+        } else {
+            "0"
+        }
     }
 }
 
@@ -210,7 +214,11 @@ pub async fn authenticate(
             dc.wlan_user_mac.clone()
         },
         suffix: dc.account_suffix.clone(),
-        login_method: if dc.login_method >= 0 { dc.login_method } else { 1 },
+        login_method: if dc.login_method >= 0 {
+            dc.login_method
+        } else {
+            1
+        },
         account_prefix: 1,
         server_suffix: String::new(),
         js_version: if dc.js_version.is_empty() {
@@ -296,7 +304,8 @@ pub async fn authenticate(
         ctx.wlan_user_mac = "000000000000".into();
     }
 
-    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url)) {
+    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url))
+    {
         Ok(c) => c,
         Err(e) => {
             return DrcomOutcome {
@@ -379,7 +388,11 @@ pub async fn authenticate(
                 }
             }
             if let Some(mac) = data.get("ss4").and_then(|v| v.as_str()) {
-                let cleaned: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_uppercase();
+                let cleaned: String = mac
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .collect::<String>()
+                    .to_uppercase();
                 if !cleaned.is_empty() {
                     ctx.wlan_user_mac = cleaned;
                 }
@@ -404,11 +417,17 @@ pub async fn authenticate(
         emit(&format!("尝试 Dr.COM 策略：{name}"), "muted");
         let url = match name {
             "drcom:plain-yau" => build_plain_url(&ctx, password, "", ""),
-            "drcom:plain-with-ac" => build_plain_url(&ctx, password, &ctx.wlan_ac_ip, &ctx.wlan_ac_name),
+            "drcom:plain-with-ac" => {
+                build_plain_url(&ctx, password, &ctx.wlan_ac_ip, &ctx.wlan_ac_name)
+            }
             "drcom:eportal-aes" => {
                 // 先执行 queryPageSet 激活会话
                 if let Ok(qps_url) = build_query_page_set_url(&ctx, &cfg.user_agent) {
-                    let _ = client.get(&qps_url).header("Referer", &referer).send().await;
+                    let _ = client
+                        .get(&qps_url)
+                        .header("Referer", &referer)
+                        .send()
+                        .await;
                 }
                 match build_aes_url(&ctx, password) {
                     Ok(u) => u,
@@ -458,12 +477,19 @@ pub async fn authenticate(
         let already = ret_code_2 || ALREADY_ONLINE_HINTS.iter().any(|h| msg.contains(h));
 
         if result_ok || already {
-            emit(&format!("服务端返回成功（{name}），正在复核外网连通性…"), "muted");
+            emit(
+                &format!("服务端返回成功（{name}），正在复核外网连通性…"),
+                "muted",
+            );
             let verify = check_online(cfg, Some(4)).await;
             if verify.online {
                 return DrcomOutcome {
                     ok: true,
-                    reason: if msg.is_empty() { "认证成功，外网复核通过".into() } else { msg },
+                    reason: if msg.is_empty() {
+                        "认证成功，外网复核通过".into()
+                    } else {
+                        msg
+                    },
                     strategy: name.into(),
                     bad_credentials: false,
                 };
@@ -484,7 +510,11 @@ pub async fn authenticate(
 
         errors.push(format!(
             "{name}: {}",
-            if msg.is_empty() { format!("HTTP {status_code}") } else { msg }
+            if msg.is_empty() {
+                format!("HTTP {status_code}")
+            } else {
+                msg
+            }
         ));
     }
 

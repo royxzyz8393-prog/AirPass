@@ -35,7 +35,9 @@ pub fn looks_like_clickthrough(html: &str) -> bool {
 
 fn same_host(a: &str, b: &str) -> bool {
     match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(ua), Ok(ub)) => ua.host_str().map(|h| h.to_lowercase()) == ub.host_str().map(|h| h.to_lowercase()),
+        (Ok(ua), Ok(ub)) => {
+            ua.host_str().map(|h| h.to_lowercase()) == ub.host_str().map(|h| h.to_lowercase())
+        }
         _ => false,
     }
 }
@@ -52,7 +54,8 @@ pub async fn authenticate(
 
     let form_re = Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form>").ok()?;
     let input_re = Regex::new(r"(?is)<input\b([^>]*)>").ok()?;
-    let attr_re = Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()?;
+    let attr_re =
+        Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()?;
 
     let parse_attrs = |raw: &str| -> HashMap<String, String> {
         let mut map = HashMap::new();
@@ -69,7 +72,8 @@ pub async fn authenticate(
         map
     };
 
-    let client = build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url)).ok()?;
+    let client =
+        build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url)).ok()?;
 
     for cap in form_re.captures_iter(page_html) {
         let f_attrs = parse_attrs(&cap[1]);
@@ -82,11 +86,17 @@ pub async fn authenticate(
             if name.is_empty() {
                 continue;
             }
-            let typ = attrs.get("type").map(|s| s.to_lowercase()).unwrap_or_else(|| "text".into());
+            let typ = attrs
+                .get("type")
+                .map(|s| s.to_lowercase())
+                .unwrap_or_else(|| "text".into());
             if typ == "hidden" || typ == "submit" {
                 fields.insert(name, attrs.get("value").cloned().unwrap_or_default());
             } else if typ == "checkbox" {
-                fields.insert(name, attrs.get("value").cloned().unwrap_or_else(|| "on".into()));
+                fields.insert(
+                    name,
+                    attrs.get("value").cloned().unwrap_or_else(|| "on".into()),
+                );
             }
         }
 
@@ -104,7 +114,10 @@ pub async fn authenticate(
             continue;
         }
 
-        let method = f_attrs.get("method").map(|s| s.to_uppercase()).unwrap_or_else(|| "POST".into());
+        let method = f_attrs
+            .get("method")
+            .map(|s| s.to_uppercase())
+            .unwrap_or_else(|| "POST".into());
         emit("公共 Wi-Fi：正在自动同意条款并放行…", "muted");
         let req = if method == "GET" {
             client.get(&target).query(&fields)

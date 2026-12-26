@@ -68,7 +68,8 @@ pub async fn authenticate(
         parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
     let query_string = parsed.query().unwrap_or("").to_string();
-    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url)) {
+    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url))
+    {
         Ok(c) => c,
         Err(e) => {
             return ProtocolOutcome {
@@ -93,20 +94,26 @@ pub async fn authenticate(
         .await
     {
         if let Ok(txt) = resp.text().await {
-          if let Ok(json) = serde_json::from_str::<Value>(&txt) {
-            let need_enc = json
-                .get("passwordEncrypt")
-                .map(|v| v == "true" || v == true)
-                .unwrap_or(false);
-            if need_enc {
-                let exp = json.get("publicKeyExponent").and_then(|v| v.as_str()).unwrap_or("");
-                let modu = json.get("publicKeyModulus").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(enc) = ruijie_rsa_encrypt(password, exp, modu) {
-                    final_pwd = enc;
-                    pwd_encrypt = "true";
+            if let Ok(json) = serde_json::from_str::<Value>(&txt) {
+                let need_enc = json
+                    .get("passwordEncrypt")
+                    .map(|v| v == "true" || v == true)
+                    .unwrap_or(false);
+                if need_enc {
+                    let exp = json
+                        .get("publicKeyExponent")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let modu = json
+                        .get("publicKeyModulus")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(enc) = ruijie_rsa_encrypt(password, exp, modu) {
+                        final_pwd = enc;
+                        pwd_encrypt = "true";
+                    }
                 }
             }
-          }
         }
     }
 
@@ -144,7 +151,11 @@ pub async fn authenticate(
     let text = resp.text().await.unwrap_or_default();
     let data: Value = serde_json::from_str(&text).unwrap_or_default();
     let result = data.get("result").and_then(|v| v.as_str()).unwrap_or("");
-    let message = data.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let message = data
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     if result.eq_ignore_ascii_case("success") {
         let verify = check_online(cfg, Some(4)).await;

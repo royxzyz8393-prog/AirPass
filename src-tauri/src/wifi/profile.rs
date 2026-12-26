@@ -277,7 +277,9 @@ pub fn set_wlan_profile(
         if ok_any {
             Ok(())
         } else {
-            Err(format!("写入 Wi-Fi 配置失败（错误码 {last_rc} / {last_reason}）"))
+            Err(format!(
+                "写入 Wi-Fi 配置失败（错误码 {last_rc} / {last_reason}）"
+            ))
         }
     }
 }
@@ -337,10 +339,7 @@ pub fn set_profile_auto_connect(
                     .or_else(|| read_profile_xml(handle, &info.InterfaceGuid, name, true));
                 if let Some(xml) = xml_opt {
                     let patched = rewrite_profile_connection_mode(&xml, auto_connect);
-                    let wide: Vec<u16> = patched
-                        .encode_utf16()
-                        .chain(std::iter::once(0))
-                        .collect();
+                    let wide: Vec<u16> = patched.encode_utf16().chain(std::iter::once(0)).collect();
                     let mut reason: u32 = 0;
                     if WlanSetProfile(
                         handle,

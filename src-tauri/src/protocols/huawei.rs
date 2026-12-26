@@ -48,7 +48,8 @@ pub async fn authenticate(
         parsed.host_str().unwrap_or(""),
         parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
-    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url)) {
+    let client = match build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(portal_url))
+    {
         Ok(c) => c,
         Err(e) => {
             return ProtocolOutcome {

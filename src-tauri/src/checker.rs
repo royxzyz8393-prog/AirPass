@@ -80,7 +80,11 @@ impl CheckResult {
     }
 }
 
-pub fn build_http_client(cfg: &Config, timeout_secs: u64, insecure: bool) -> Result<reqwest::Client, String> {
+pub fn build_http_client(
+    cfg: &Config,
+    timeout_secs: u64,
+    insecure: bool,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .user_agent(&cfg.user_agent)
@@ -90,7 +94,9 @@ pub fn build_http_client(cfg: &Config, timeout_secs: u64, insecure: bool) -> Res
     if !cfg.use_system_proxy {
         builder = builder.no_proxy();
     }
-    builder.build().map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
+    builder
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
 }
 
 fn decode_basic_html_entities(raw: &str) -> String {
@@ -119,9 +125,9 @@ fn resolve_http_redirect(raw: &str, base_url: &str) -> Option<String> {
         return None;
     }
 
-    let parsed = url::Url::parse(&cleaned).or_else(|_| {
-        url::Url::parse(base_url).and_then(|base| base.join(&cleaned))
-    }).ok()?;
+    let parsed = url::Url::parse(&cleaned)
+        .or_else(|_| url::Url::parse(base_url).and_then(|base| base.join(&cleaned)))
+        .ok()?;
 
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some_and(|h| !h.is_empty()) => {
@@ -233,7 +239,10 @@ pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
     let msg = err.to_string().to_lowercase();
     if err.is_timeout() {
         "timeout"
-    } else if msg.contains("dns") || msg.contains("failed to lookup") || msg.contains("no such host") {
+    } else if msg.contains("dns")
+        || msg.contains("failed to lookup")
+        || msg.contains("no such host")
+    {
         "dns-error"
     } else if msg.contains("refused") {
         "refused"
@@ -286,8 +295,7 @@ async fn probe_one(client: reqwest::Client, target: CheckTarget) -> ProbeOutcome
     let body_lower = body.to_lowercase();
 
     let matched = if target.expect_status > 0 && status == target.expect_status {
-        target.expect_text.is_empty()
-            || body_lower.contains(&target.expect_text.to_lowercase())
+        target.expect_text.is_empty() || body_lower.contains(&target.expect_text.to_lowercase())
     } else if !target.expect_text.is_empty() {
         status == 200 && body_lower.contains(&target.expect_text.to_lowercase())
     } else {
@@ -352,7 +360,11 @@ pub async fn check_online(cfg: &Config, timeout_override: Option<u64>) -> CheckR
             match outcome {
                 ProbeOutcome::Online { detail, status } => {
                     set.abort_all();
-                    return CheckResult::online(detail, started.elapsed().as_millis() as u64, status);
+                    return CheckResult::online(
+                        detail,
+                        started.elapsed().as_millis() as u64,
+                        status,
+                    );
                 }
                 ProbeOutcome::Redirect { portal, status } => {
                     if redirect_portal.is_none() {
@@ -365,7 +377,9 @@ pub async fn check_online(cfg: &Config, timeout_override: Option<u64>) -> CheckR
                     }
                 }
                 ProbeOutcome::Error { kind, detail } => {
-                    if first_err.is_none() || first_err.as_ref().is_some_and(|(k, _)| *k == "unreachable") {
+                    if first_err.is_none()
+                        || first_err.as_ref().is_some_and(|(k, _)| *k == "unreachable")
+                    {
                         first_err = Some((kind, detail));
                     }
                 }

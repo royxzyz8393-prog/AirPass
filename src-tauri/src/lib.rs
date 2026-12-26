@@ -101,28 +101,35 @@ pub struct AuthLogEvent {
 
 fn to_ui_config(cfg: &Config) -> UiConfig {
     let active_prof = cfg.profile_for(&cfg.wifi_ssid);
-    let (portal_url, username, password_enc, service_option, connect_mode, portal_auth_enabled, custom) =
-        if let Some(p) = active_prof {
-            (
-                p.portal_url,
-                p.username,
-                p.password_enc,
-                p.service_option,
-                p.connect_mode,
-                p.portal_auth_enabled,
-                p.custom,
-            )
-        } else {
-            (
-                cfg.portal_url.clone(),
-                cfg.username.clone(),
-                cfg.password_enc.clone(),
-                cfg.service_option.clone(),
-                cfg.wifi_connect_mode.clone(),
-                cfg.portal_auth_enabled,
-                cfg.custom.clone(),
-            )
-        };
+    let (
+        portal_url,
+        username,
+        password_enc,
+        service_option,
+        connect_mode,
+        portal_auth_enabled,
+        custom,
+    ) = if let Some(p) = active_prof {
+        (
+            p.portal_url,
+            p.username,
+            p.password_enc,
+            p.service_option,
+            p.connect_mode,
+            p.portal_auth_enabled,
+            p.custom,
+        )
+    } else {
+        (
+            cfg.portal_url.clone(),
+            cfg.username.clone(),
+            cfg.password_enc.clone(),
+            cfg.service_option.clone(),
+            cfg.wifi_connect_mode.clone(),
+            cfg.portal_auth_enabled,
+            cfg.custom.clone(),
+        )
+    };
 
     let has_password = !password_enc.is_empty();
     let password_valid = has_password && crypto::unprotect(&password_enc).is_ok();
@@ -269,22 +276,37 @@ async fn check_network() -> Result<checker::CheckResult, String> {
 }
 
 #[tauri::command]
-async fn probe_portal_cmd(app: AppHandle, ssid: Option<String>) -> Result<auth::ProbeResult, String> {
+async fn probe_portal_cmd(
+    app: AppHandle,
+    ssid: Option<String>,
+) -> Result<auth::ProbeResult, String> {
     emit_log(&app, "正在探测认证门户…", "muted");
     let mut cfg = Config::load().unwrap_or_default();
     let target_ssid = ssid.unwrap_or_else(|| {
         let snap = wifi::snapshot();
-        if snap.connected { snap.ssid } else { cfg.wifi_ssid.clone() }
+        if snap.connected {
+            snap.ssid
+        } else {
+            cfg.wifi_ssid.clone()
+        }
     });
     let res = auth::probe_portal_for_ssid(&cfg, &target_ssid).await;
     if res.ok && !res.url.is_empty() {
-        emit_log(&app, &format!("已发现 {}：{}", res.portal_type, res.url), "good");
+        emit_log(
+            &app,
+            &format!("已发现 {}：{}", res.portal_type, res.url),
+            "good",
+        );
         if target_ssid.is_empty() && cfg.portal_url.is_empty() {
             cfg.portal_url = res.url.clone();
             let _ = cfg.save();
         }
     } else {
-        emit_log(&app, &format!("{}：{}", res.label, res.detail), &res.severity);
+        emit_log(
+            &app,
+            &format!("{}：{}", res.label, res.detail),
+            &res.severity,
+        );
     }
     Ok(res)
 }
@@ -479,7 +501,8 @@ async fn connect_wifi_network(
     }
 
     if check.kind == "redirect" || check.kind == "hijack" || cfg.profile_for(&target).is_some() {
-        let res = auth::run_login_for_ssid(&cfg, &target, &|text, lvl| emit_log(&app, text, lvl)).await;
+        let res =
+            auth::run_login_for_ssid(&cfg, &target, &|text, lvl| emit_log(&app, text, lvl)).await;
         return Ok(res);
     }
 
@@ -544,7 +567,8 @@ async fn connect_and_login(app: AppHandle) -> Result<auth::AuthResult, String> {
         String::new()
     };
 
-    let res = auth::run_login_for_ssid(&cfg, &active_ssid, &|text, lvl| emit_log(&app, text, lvl)).await;
+    let res =
+        auth::run_login_for_ssid(&cfg, &active_ssid, &|text, lvl| emit_log(&app, text, lvl)).await;
     emit_log(
         &app,
         &format!("{}：{}", res.label, res.reason),
@@ -806,7 +830,11 @@ async fn open_external(target: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn window_action(app: AppHandle, window: tauri::WebviewWindow, action: String) -> Result<(), String> {
+fn window_action(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    action: String,
+) -> Result<(), String> {
     match action.as_str() {
         "close" | "exit" => {
             app.exit(0);

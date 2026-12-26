@@ -332,9 +332,8 @@ impl Redactor {
         static KV_RE: OnceLock<Regex> = OnceLock::new();
         static JSON_KV_RE: OnceLock<Regex> = OnceLock::new();
 
-        let bearer_re = BEARER_RE.get_or_init(|| {
-            Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}").unwrap()
-        });
+        let bearer_re = BEARER_RE
+            .get_or_init(|| Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}").unwrap());
         let header_line_re = HEADER_LINE_RE.get_or_init(|| {
             Regex::new(r"(?im)^((?:set-)?cookie|authorization|proxy-authorization|x-[a-z0-9-]*token[a-z0-9-]*)\s*:\s*.*$")
                 .unwrap()
@@ -383,15 +382,15 @@ impl Redactor {
         static URL_IN_HTML_RE: OnceLock<Regex> = OnceLock::new();
 
         let data_uri_re = DATA_URI_RE.get_or_init(|| {
-            Regex::new(r"(?i)(data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=\s]{32,}").unwrap()
+            Regex::new(r"(?i)(data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,)[A-Za-z0-9+/=\s]{32,}")
+                .unwrap()
         });
         let input_tag_re = INPUT_TAG_RE.get_or_init(|| Regex::new(r"(?is)<input\b[^>]*>").unwrap());
         let value_attr_re = VALUE_ATTR_RE.get_or_init(|| {
             Regex::new(r#"(?is)(\bvalue\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#).unwrap()
         });
-        let url_in_html_re = URL_IN_HTML_RE.get_or_init(|| {
-            Regex::new(r#"https?://[^\s"'<>]+"#).unwrap()
-        });
+        let url_in_html_re =
+            URL_IN_HTML_RE.get_or_init(|| Regex::new(r#"https?://[^\s"'<>]+"#).unwrap());
 
         let no_b64 = data_uri_re.replace_all(html, "${1}[OMITTED]");
 
@@ -415,9 +414,8 @@ impl Redactor {
         });
 
         // 脱敏 HTML 中内嵌的 http(s) URL 查询参数
-        let urls_clean = url_in_html_re.replace_all(&inputs_clean, |caps: &Captures| {
-            self.redact_url(&caps[0])
-        });
+        let urls_clean =
+            url_in_html_re.replace_all(&inputs_clean, |caps: &Captures| self.redact_url(&caps[0]));
 
         let fully_redacted = self.redact_text(&urls_clean);
         truncate_utf8(&fully_redacted, max_chars)
@@ -463,9 +461,11 @@ fn looks_like_token_value(val: &str) -> bool {
     // JWT (header.payload.sig)
     let dot_parts: Vec<&str> = v.split('.').collect();
     if dot_parts.len() == 3
-        && dot_parts
-            .iter()
-            .all(|p| p.len() >= 8 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        && dot_parts.iter().all(|p| {
+            p.len() >= 8
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
     {
         return true;
     }
@@ -634,7 +634,8 @@ pub async fn collect_diagnostics(cfg: &Config) -> DiagnosticReport {
                     } else {
                         let body = auth::decode_html(&bytes, &ct);
                         let body_low = body.to_lowercase();
-                        let matched = if target.expect_status > 0 && status == target.expect_status {
+                        let matched = if target.expect_status > 0 && status == target.expect_status
+                        {
                             target.expect_text.is_empty()
                                 || body_low.contains(&target.expect_text.to_lowercase())
                         } else if !target.expect_text.is_empty() {
@@ -746,7 +747,8 @@ pub async fn collect_diagnostics(cfg: &Config) -> DiagnosticReport {
                         let name = k.as_str().to_ascii_lowercase();
                         if SAFE_RESPONSE_HEADERS.contains(&name.as_str()) {
                             if let Ok(val_str) = v.to_str() {
-                                safe_headers.insert(name.clone(), redactor.redact_header(&name, val_str));
+                                safe_headers
+                                    .insert(name.clone(), redactor.redact_header(&name, val_str));
                             }
                         }
                     }
@@ -822,7 +824,8 @@ pub async fn collect_diagnostics(cfg: &Config) -> DiagnosticReport {
     }
 
     let portal_analysis = if !final_portal_url.is_empty() || !final_portal_html.is_empty() {
-        let detected = auth::detect_protocol_label(&final_portal_url, &final_portal_html).to_string();
+        let detected =
+            auth::detect_protocol_label(&final_portal_url, &final_portal_html).to_string();
         let title = redactor.redact_text(&extract_title(&final_portal_html));
         let forms = extract_forms_meta(&final_portal_html, &final_portal_url, &redactor);
         let snippet = redactor.redact_html(&final_portal_html, MAX_HTML_SNIPPET_CHARS);
@@ -840,7 +843,11 @@ pub async fn collect_diagnostics(cfg: &Config) -> DiagnosticReport {
     let last_auth_trace = latest_auth_trace().map(|mut trace| {
         trace.portal_url = redactor.redact_url(&trace.portal_url);
         trace.reason = redactor.redact_text(&trace.reason);
-        trace.steps = trace.steps.iter().map(|s| redactor.redact_text(s)).collect();
+        trace.steps = trace
+            .steps
+            .iter()
+            .map(|s| redactor.redact_text(s))
+            .collect();
         trace
     });
 
@@ -863,9 +870,9 @@ pub fn diagnostics_dir() -> PathBuf {
 /// 生成并保存脱敏诊断 JSON 文件到 `<data_dir>/diagnostics/`。
 pub async fn export_diagnostics_file(cfg: &Config) -> Result<DiagnosticExportResult, String> {
     let report = collect_diagnostics(cfg).await;
-    let content =
-        serde_json::to_string_pretty(&report).map_err(|e| format!("序列化诊断信息失败：{e}"))?
-            + "\n";
+    let content = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("序列化诊断信息失败：{e}"))?
+        + "\n";
 
     let dir = diagnostics_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建诊断目录失败：{e}"))?;
@@ -910,9 +917,15 @@ mod tests {
         assert!(clean_url.contains("ac_id=1"));
         assert!(clean_url.contains("%5BREDACTED%5D") || clean_url.contains("[REDACTED]"));
 
-        assert_eq!(redactor.redact_header("Set-Cookie", "JSESSIONID=SECRET123; HttpOnly"), REDACTED);
+        assert_eq!(
+            redactor.redact_header("Set-Cookie", "JSESSIONID=SECRET123; HttpOnly"),
+            REDACTED
+        );
         assert_eq!(redactor.redact_header("Cookie", "sid=abc"), REDACTED);
-        assert_eq!(redactor.redact_header("Authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"), REDACTED);
+        assert_eq!(
+            redactor.redact_header("Authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"),
+            REDACTED
+        );
         assert_eq!(redactor.redact_header("Server", "nginx/1.24"), "nginx/1.24");
     }
 

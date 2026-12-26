@@ -634,7 +634,12 @@ pub fn local_hms_string() -> String {
     #[cfg(not(windows))]
     {
         let secs = now_unix() % 86400;
-        format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+        format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
     }
 }
 
@@ -659,10 +664,9 @@ mod tests {
 
     #[test]
     fn legacy_global_insecure_tls_is_ignored() {
-        let cfg: Config = serde_json::from_str(
-            r#"{"insecure_tls": true, "tls_insecure_hosts": ["10.0.0.1"]}"#,
-        )
-        .unwrap();
+        let cfg: Config =
+            serde_json::from_str(r#"{"insecure_tls": true, "tls_insecure_hosts": ["10.0.0.1"]}"#)
+                .unwrap();
         assert!(!cfg.tls_insecure_for("https://example.com"));
         assert!(cfg.tls_insecure_for("https://10.0.0.1/login"));
     }
