@@ -71,20 +71,65 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div class="theme-mini" role="radiogroup" aria-label="外观">
-          <label class="tm-opt" title="跟随系统">
-            <input type="radio" name="theme_mode" value="system" checked />
-            <span>自动</span>
-          </label>
-          <label class="tm-opt" title="浅色">
-            <input type="radio" name="theme_mode" value="light" />
-            <span>浅色</span>
-          </label>
-          <label class="tm-opt" title="深色">
-            <input type="radio" name="theme_mode" value="dark" />
-            <span>深色</span>
-          </label>
+        <div class="appearance-popover" id="appearance-popover" hidden role="dialog" aria-label="外观与材质">
+          <div class="pop-section">
+            <div class="pop-label">外观</div>
+            <div class="theme-mini" role="radiogroup" aria-label="外观">
+              <label class="tm-opt" title="跟随系统">
+                <input type="radio" name="theme_mode" value="system" checked />
+                <span>自动</span>
+              </label>
+              <label class="tm-opt" title="浅色">
+                <input type="radio" name="theme_mode" value="light" />
+                <span>浅色</span>
+              </label>
+              <label class="tm-opt" title="深色">
+                <input type="radio" name="theme_mode" value="dark" />
+                <span>深色</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="pop-section">
+            <div class="pop-label">材质</div>
+            <div class="theme-mini" role="radiogroup" aria-label="材质">
+              <label class="tm-opt" title="不透明纯色">
+                <input type="radio" name="material_mode" value="solid" checked />
+                <span>纯色</span>
+              </label>
+              <label class="tm-opt" title="Windows 11 Mica 柔和磨砂">
+                <input type="radio" name="material_mode" value="mica" />
+                <span>磨砂</span>
+              </label>
+              <label class="tm-opt" title="Acrylic 液态毛玻璃">
+                <input type="radio" name="material_mode" value="glass" />
+                <span>玻璃</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="pop-section">
+            <div class="pop-label">窗口按钮</div>
+            <div class="theme-mini cols-2" role="radiogroup" aria-label="窗口按钮风格">
+              <label class="tm-opt" title="左上角三点">
+                <input type="radio" name="win_controls" value="mac" checked />
+                <span>macOS</span>
+              </label>
+              <label class="tm-opt" title="右上角最小化、最大化与关闭">
+                <input type="radio" name="win_controls" value="win" />
+                <span>Windows</span>
+              </label>
+            </div>
+          </div>
         </div>
+
+        <button class="appearance-trigger" id="appearance-trigger" type="button" aria-expanded="false" aria-controls="appearance-popover">
+          <span class="appearance-trigger-left">
+            <span class="appearance-glyph" id="appearance-icon" aria-hidden="true">☀</span>
+            <span id="appearance-summary">自动 · 纯色</span>
+          </span>
+          <span class="appearance-chev" aria-hidden="true">⌃⌄</span>
+        </button>
       </div>
     </aside>
 
@@ -92,12 +137,25 @@
     <div class="main-pane">
       <header class="pane-header" data-tauri-drag-region>
         <h1 class="pane-title" id="page-title" data-tauri-drag-region>网络</h1>
-        <button class="icon-btn" id="btn-header-refresh" title="刷新" aria-label="刷新" type="button">
-          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M15.8 9.6A5.8 5.8 0 1 1 14 5.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-            <path d="M14.5 2.8v3.3h-3.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
+        <div class="header-actions">
+          <button class="icon-btn" id="btn-header-refresh" title="刷新" aria-label="刷新" type="button">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M15.8 9.6A5.8 5.8 0 1 1 14 5.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              <path d="M14.5 2.8v3.3h-3.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div class="win-controls" aria-label="窗口控制">
+            <button class="win-btn" id="win-min-alt" type="button" title="最小化" aria-label="最小化">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8"/></svg>
+            </button>
+            <button class="win-btn" id="win-max-alt" type="button" title="最大化" aria-label="最大化">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg>
+            </button>
+            <button class="win-btn win-btn-close" id="win-close-alt" type="button" title="隐藏到系统托盘" aria-label="隐藏到系统托盘">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+            </button>
+          </div>
+        </div>
       </header>
 
       <div class="toast-host" aria-live="polite">
@@ -110,46 +168,98 @@
       <main class="pane-content">
         <!-- ========== PAGE 1: 网络 ========== -->
         <section class="page active" id="page-overview">
-          <div class="hero-card" id="hero-card" data-state="checking">
-            <div class="hero-left">
-              <div class="hero-emblem" aria-hidden="true">
-                <svg viewBox="0 0 28 28" fill="none">
-                  <path d="M5 12.2C10 7.7 18 7.7 23 12.2" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
-                  <path d="M8.5 16.1C11.5 13.4 16.5 13.4 19.5 16.1" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
-                  <circle cx="14" cy="20" r="2" fill="currentColor"/>
-                </svg>
-              </div>
-              <div class="hero-info" id="hero-info" title="点击查看 IP 与网关">
-                <div class="hero-title-row">
-                  <h2 class="hero-title" id="ov-headline">检测中…</h2>
-                  <span class="pill pill-muted" id="ov-badge">检测中</span>
+          <div class="overview-side">
+            <div class="hero-card" id="hero-card" data-state="checking">
+              <div class="hero-left">
+                <div class="hero-emblem" aria-hidden="true">
+                  <svg viewBox="0 0 28 28" fill="none">
+                    <path d="M5 12.2C10 7.7 18 7.7 23 12.2" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+                    <path d="M8.5 16.1C11.5 13.4 16.5 13.4 19.5 16.1" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+                    <circle cx="14" cy="20" r="2" fill="currentColor"/>
+                  </svg>
                 </div>
-                <div class="hero-meta" id="ov-meta"></div>
-                <div class="hero-net-detail" id="ov-net-detail" hidden title="点击复制 IP"></div>
+                <div class="hero-info" id="hero-info" title="点击查看 IP 与网关">
+                  <div class="hero-title-row">
+                    <h2 class="hero-title" id="ov-headline">检测中…</h2>
+                    <span class="pill pill-muted" id="ov-badge">检测中</span>
+                  </div>
+                  <div class="hero-meta" id="ov-meta"></div>
+                  <div class="hero-net-detail" id="ov-net-detail" hidden title="点击复制 IP"></div>
+                </div>
+              </div>
+              <button class="btn btn-primary" id="btn-connect-now" type="button">连接网络</button>
+            </div>
+
+            <div class="fallback-card" id="portal-fallback-card" hidden role="region" aria-label="手动认证兜底">
+              <div class="fallback-head">
+                <div class="fallback-text">
+                  <div class="fallback-title-row">
+                    <span class="fallback-title" id="fallback-title">静默认证未通过</span>
+                    <span class="pill pill-warn" id="fallback-proto" hidden></span>
+                  </div>
+                  <div class="fallback-reason" id="fallback-reason"></div>
+                </div>
+                <button class="row-ghost-btn" id="btn-fallback-dismiss" type="button" aria-label="关闭提示">关闭</button>
+              </div>
+              <div class="fallback-actions">
+                <button class="btn btn-primary btn-sm" id="btn-fallback-browser" type="button">浏览器打开认证页</button>
+                <button class="btn btn-secondary btn-sm" id="btn-fallback-webview" type="button">内置窗口打开</button>
+                <button class="btn btn-tinted btn-sm" id="btn-fallback-diag" type="button">导出脱敏诊断</button>
               </div>
             </div>
-            <button class="btn btn-primary" id="btn-connect-now" type="button">连接网络</button>
+
+            <div class="group-card detail-card" id="ov-detail-card" hidden>
+              <button class="kv-row kv-row-btn" id="ov-detail-ip-row" type="button" title="点击复制 IPv4" hidden>
+                <span class="kv-key">IPv4</span>
+                <span class="kv-val mono" id="ov-detail-ip"></span>
+              </button>
+              <button class="kv-row kv-row-btn" id="ov-detail-gw-row" type="button" title="点击复制网关" hidden>
+                <span class="kv-key">网关</span>
+                <span class="kv-val mono" id="ov-detail-gw"></span>
+              </button>
+              <div class="kv-row" id="ov-detail-sec-row" hidden>
+                <span class="kv-key">安全</span>
+                <span class="kv-val" id="ov-detail-sec"></span>
+              </div>
+              <div class="kv-row" id="ov-detail-iface-row" hidden>
+                <span class="kv-key">网卡</span>
+                <span class="kv-val" id="ov-detail-iface"></span>
+              </div>
+            </div>
+
+            <div class="group-card daemon-card" id="ov-daemon-card" hidden>
+              <div class="kv-row" id="ov-daemon-target-row" hidden>
+                <span class="kv-key">目标</span>
+                <span class="kv-val strong" id="ov-daemon-target"></span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-key">守护</span>
+                <span class="pill pill-muted" id="ov-daemon-pill">关闭</span>
+              </div>
+            </div>
+
+            <div class="group-card activity-card" id="ov-activity-card" hidden>
+              <div class="card-mini-title">最近动态</div>
+              <div id="ov-activity-list"></div>
+            </div>
+
+            <div class="group-card tools-card" id="ov-tools-card">
+              <button class="kv-row kv-row-btn" id="ov-tool-diag" type="button">
+                <span class="kv-val">导出诊断</span>
+                <span class="kv-chevron" aria-hidden="true">›</span>
+              </button>
+              <button class="kv-row kv-row-btn" id="ov-tool-log" type="button">
+                <span class="kv-val">查看日志</span>
+                <span class="kv-chevron" aria-hidden="true">›</span>
+              </button>
+              <button class="kv-row kv-row-btn" id="ov-tool-wifi" type="button">
+                <span class="kv-val">系统 Wi-Fi</span>
+                <span class="kv-chevron" aria-hidden="true">›</span>
+              </button>
+            </div>
           </div>
 
-          <div class="fallback-card" id="portal-fallback-card" hidden role="region" aria-label="手动认证兜底">
-            <div class="fallback-head">
-              <div class="fallback-text">
-                <div class="fallback-title-row">
-                  <span class="fallback-title" id="fallback-title">静默认证未通过</span>
-                  <span class="pill pill-warn" id="fallback-proto" hidden></span>
-                </div>
-                <div class="fallback-reason" id="fallback-reason"></div>
-              </div>
-              <button class="row-ghost-btn" id="btn-fallback-dismiss" type="button" aria-label="关闭提示">关闭</button>
-            </div>
-            <div class="fallback-actions">
-              <button class="btn btn-primary btn-sm" id="btn-fallback-browser" type="button">浏览器打开认证页</button>
-              <button class="btn btn-secondary btn-sm" id="btn-fallback-webview" type="button">内置窗口打开</button>
-              <button class="btn btn-tinted btn-sm" id="btn-fallback-diag" type="button">导出脱敏诊断</button>
-            </div>
-          </div>
-
-          <div class="group-card">
+          <div class="group-card wifi-card">
             <div class="card-header">
               <span class="card-title">附近网络</span>
               <div class="card-header-right">
@@ -165,114 +275,120 @@
 
         <!-- ========== PAGE 2: 设置 ========== -->
         <section class="page" id="page-settings">
-          <div class="group-card">
-            <div class="form-row">
-              <label class="row-label" for="in-ssid">网络名称</label>
-              <input class="apple-input" id="in-ssid" type="text" list="ssid-list" placeholder="选择或输入 Wi-Fi" autocomplete="off" />
-              <datalist id="ssid-list"></datalist>
-            </div>
+          <div class="settings-pair">
+            <div class="group-card settings-card-left">
+              <div class="form-row">
+                <label class="row-label" for="in-ssid">网络名称</label>
+                <input class="apple-input" id="in-ssid" type="text" list="ssid-list" placeholder="选择或输入 Wi-Fi" autocomplete="off" />
+                <datalist id="ssid-list"></datalist>
+              </div>
 
-            <div class="form-row">
-              <label class="row-label" for="in-portal">认证地址</label>
-              <div class="input-with-btn">
-                <input class="apple-input" id="in-portal" type="url" placeholder="留空自动探测" autocomplete="off" />
-                <button class="btn btn-tinted btn-sm" id="btn-probe-inline" type="button">探测</button>
+              <div class="form-row">
+                <label class="row-label" for="in-portal">认证地址</label>
+                <div class="input-with-btn">
+                  <input class="apple-input" id="in-portal" type="url" placeholder="留空自动探测" autocomplete="off" />
+                  <button class="btn btn-tinted btn-sm" id="btn-probe-inline" type="button">探测</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label class="row-label" for="in-account">账号</label>
+                <input class="apple-input" id="in-account" type="text" placeholder="账号 / 学号" autocomplete="username" />
+              </div>
+
+              <div class="form-row">
+                <label class="row-label" for="in-password">密码</label>
+                <div class="input-with-btn">
+                  <input class="apple-input" id="in-password" type="password" placeholder="留空不修改" autocomplete="current-password" />
+                  <button class="btn btn-secondary btn-sm" id="btn-toggle-pwd" type="button">显示</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label class="row-label" for="in-service">运营商</label>
+                <input class="apple-input" id="in-service" type="text" placeholder="可选" autocomplete="off" />
               </div>
             </div>
 
-            <div class="form-row">
-              <label class="row-label" for="in-account">账号</label>
-              <input class="apple-input" id="in-account" type="text" placeholder="账号 / 学号" autocomplete="username" />
-            </div>
-
-            <div class="form-row">
-              <label class="row-label" for="in-password">密码</label>
-              <div class="input-with-btn">
-                <input class="apple-input" id="in-password" type="password" placeholder="留空不修改" autocomplete="current-password" />
-                <button class="btn btn-secondary btn-sm" id="btn-toggle-pwd" type="button">显示</button>
+            <div class="group-card settings-card-right">
+              <div class="form-row">
+                <span class="row-label">连接方式</span>
+                <div class="segmented" role="radiogroup" aria-label="连接方式">
+                  <label class="seg-opt">
+                    <input type="radio" name="wifi_mode" value="open" checked />
+                    <span>开放网络</span>
+                  </label>
+                  <label class="seg-opt">
+                    <input type="radio" name="wifi_mode" value="saved" />
+                    <span>已保存</span>
+                  </label>
+                </div>
               </div>
-            </div>
 
-            <div class="form-row">
-              <label class="row-label" for="in-service">运营商</label>
-              <input class="apple-input" id="in-service" type="text" placeholder="可选" autocomplete="off" />
+              <div class="setting-row">
+                <span class="row-label">网页认证</span>
+                <label class="apple-switch">
+                  <input type="checkbox" id="in-portal-auth" role="switch" switch checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="form-row">
+                <label class="row-label" for="target-ssid">后台目标网络</label>
+                <select class="apple-input target-select" id="target-ssid" disabled>
+                  <option value="">请先保存网络</option>
+                </select>
+              </div>
+
+              <div class="setting-row">
+                <span class="row-label">后台自动连接 <span class="card-meta" id="auto-connect-hint" hidden></span></span>
+                <label class="apple-switch">
+                  <input type="checkbox" id="toggle-auto" role="switch" switch />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <span class="row-label">开机启动</span>
+                <label class="apple-switch">
+                  <input type="checkbox" id="toggle-autostart" role="switch" switch />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
             </div>
           </div>
 
-          <div class="group-card">
-            <div class="form-row">
-              <span class="row-label">连接方式</span>
-              <div class="segmented" role="radiogroup" aria-label="连接方式">
-                <label class="seg-opt">
-                  <input type="radio" name="wifi_mode" value="open" checked />
-                  <span>开放网络</span>
-                </label>
-                <label class="seg-opt">
-                  <input type="radio" name="wifi_mode" value="saved" />
-                  <span>已保存</span>
-                </label>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <span class="row-label">网页认证</span>
-              <label class="apple-switch">
-                <input type="checkbox" id="in-portal-auth" role="switch" switch checked />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-
-            <div class="form-row">
-              <label class="row-label" for="target-ssid">后台目标网络</label>
-              <select class="apple-input" id="target-ssid" disabled>
-                <option value="">请先保存网络</option>
-              </select>
-            </div>
-            <div class="setting-row">
-              <span class="row-label">后台自动连接 <span class="card-meta" id="auto-connect-hint" hidden></span></span>
-              <label class="apple-switch">
-                <input type="checkbox" id="toggle-auto" role="switch" switch />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-
-            <details class="advanced-disclosure">
-              <summary>高级</summary>
-              <div class="advanced-body">
-                <div class="setting-row compact">
-                  <span class="row-label">开机启动</span>
-                  <label class="apple-switch">
-                    <input type="checkbox" id="toggle-autostart" role="switch" switch />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
-                <div class="form-row compact">
+          <details class="group-card advanced-disclosure advanced-card" id="settings-advanced">
+            <summary>高级</summary>
+            <div class="advanced-body">
+              <div class="adv-grid">
+                <div class="form-row compact adv-field">
                   <label class="row-label" for="in-custom-url">自定义接口</label>
                   <input class="apple-input" id="in-custom-url" type="url" placeholder="可选" />
                 </div>
-                <div class="form-row compact">
+                <div class="form-row compact adv-field">
                   <label class="row-label" for="in-custom-user">账号字段</label>
                   <input class="apple-input" id="in-custom-user" type="text" placeholder="可选" />
                 </div>
-                <div class="form-row compact">
+                <div class="form-row compact adv-field">
                   <label class="row-label" for="in-custom-pass">密码字段</label>
                   <input class="apple-input" id="in-custom-pass" type="text" placeholder="可选" />
                 </div>
-                <div class="adv-links">
-                  <button class="btn btn-secondary btn-sm" id="btn-open-portal" type="button">打开认证页</button>
-                  <button class="btn btn-secondary btn-sm" id="btn-open-portal-webview" type="button">内置窗口认证</button>
-                  <button class="btn btn-tinted btn-sm" id="btn-export-diag" type="button">导出脱敏诊断</button>
-                  <button class="btn btn-secondary btn-sm" id="btn-open-log" type="button">日志</button>
-                  <button class="btn btn-secondary btn-sm" id="btn-open-datadir" type="button">数据目录</button>
-                  <button class="btn btn-secondary btn-sm" id="btn-open-wifi" type="button">系统 Wi-Fi</button>
-                </div>
               </div>
-            </details>
-          </div>
+              <div class="adv-links">
+                <button class="btn btn-secondary btn-sm" id="btn-open-portal" type="button">打开认证页</button>
+                <button class="btn btn-secondary btn-sm" id="btn-open-portal-webview" type="button">内置窗口认证</button>
+                <button class="btn btn-tinted btn-sm" id="btn-export-diag" type="button">导出脱敏诊断</button>
+                <button class="btn btn-secondary btn-sm" id="btn-open-log" type="button">日志</button>
+                <button class="btn btn-secondary btn-sm" id="btn-open-datadir" type="button">数据目录</button>
+                <button class="btn btn-secondary btn-sm" id="btn-open-wifi" type="button">系统 Wi-Fi</button>
+              </div>
+            </div>
+          </details>
 
           <div class="save-bar">
-            <button class="btn btn-primary" id="btn-save" type="button" disabled>保存</button>
             <button class="btn btn-secondary" id="btn-test-conn" type="button">立即认证</button>
+            <button class="btn btn-primary" id="btn-save" type="button" disabled>保存</button>
           </div>
         </section>
         <section class="page" id="page-updates">

@@ -774,6 +774,50 @@ fn window_action(window: tauri::WebviewWindow, action: String) -> Result<(), Str
     }
 }
 
+#[tauri::command]
+fn set_window_material(
+    window: tauri::WebviewWindow,
+    material: String,
+    dark: bool,
+) -> Result<(), String> {
+    use tauri::window::{Color, Effect, EffectState, EffectsBuilder};
+
+    match material.as_str() {
+        "mica" => {
+            let eff = if dark {
+                Effect::MicaDark
+            } else {
+                Effect::MicaLight
+            };
+            window
+                .set_effects(
+                    EffectsBuilder::new()
+                        .effect(eff)
+                        .state(EffectState::Active)
+                        .build(),
+                )
+                .map_err(|e| e.to_string())
+        }
+        "glass" => {
+            let tint = if dark {
+                Color(20, 22, 32, 195)
+            } else {
+                Color(246, 248, 252, 185)
+            };
+            window
+                .set_effects(
+                    EffectsBuilder::new()
+                        .effect(Effect::Acrylic)
+                        .state(EffectState::Active)
+                        .color(tint)
+                        .build(),
+                )
+                .map_err(|e| e.to_string())
+        }
+        _ => window.set_effects(None).map_err(|e| e.to_string()),
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -872,6 +916,7 @@ pub fn run_gui() {
             updates::check_update,
             updates::install_update,
             window_action,
+            set_window_material,
             get_dashboard,
             get_profile,
             scan_wifi,

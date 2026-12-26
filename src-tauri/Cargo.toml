@@ -1,6 +1,6 @@
 [package]
 name = "airpass"
-version = "4.2.0"
+version = "4.3.0"
 description = "AirPass — Fast Apple-style multi-protocol Wi-Fi & captive-portal assistant (Rust + Tauri v2)"
 authors = ["AirPass Contributors"]
 edition = "2021"

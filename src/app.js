@@ -36,9 +36,150 @@
     showNetDetail: false,
     authFallback: null,
     diagBusy: false,
+    activities: [],
+    lastActivityKey: "",
+    lastSeededTs: 0,
   };
 
   const $ = (id) => document.getElementById(id);
+  const wideQuery = window.matchMedia?.("(min-width: 1000px)");
+
+  function formatTimeHHMM(tsMs = Date.now()) {
+    const d = new Date(tsMs);
+    if (Number.isNaN(d.getTime())) return "";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  function recordActivity(name, status, severity = "muted", tsMs = Date.now()) {
+    const cleanName = (name || "").trim();
+    const cleanStatus = (status || "").trim();
+    if (!cleanName && !cleanStatus) return;
+    const key = `${cleanName}|${cleanStatus}|${severity}`;
+    if (key === state.lastActivityKey) return;
+    state.lastActivityKey = key;
+    state.activities.unshift({
+      time: formatTimeHHMM(tsMs),
+      name: cleanName || "网络",
+      status: cleanStatus,
+      severity: severity || "muted",
+    });
+    if (state.activities.length > 3) state.activities.length = 3;
+    renderActivityCard();
+  }
+
+  function renderActivityCard() {
+    const card = $("ov-activity-card");
+    const list = $("ov-activity-list");
+    if (!card || !list) return;
+    if (!state.activities.length) {
+      card.hidden = true;
+      list.innerHTML = "";
+      return;
+    }
+    card.hidden = false;
+    list.replaceChildren(...state.activities.map((item) => {
+      const row = document.createElement("div");
+      row.className = "kv-row";
+
+      const left = document.createElement("div");
+      left.className = "activity-left";
+      const dot = document.createElement("span");
+      dot.className = "activity-dot";
+      dot.dataset.severity = item.severity;
+      const name = document.createElement("span");
+      name.className = "kv-val";
+      name.textContent = item.name;
+      left.append(dot, name);
+
+      const meta = document.createElement("span");
+      meta.className = "activity-meta";
+      meta.textContent = item.time ? `${item.time} · ${item.status}` : item.status;
+
+      row.append(left, meta);
+      return row;
+    }));
+  }
+
+  function copyText(text, label = text) {
+    if (!text || !navigator.clipboard?.writeText) return;
+    navigator.clipboard.writeText(text)
+      .then(() => showToast(`已复制 ${label}`, "good"))
+      .catch(() => {});
+  }
+
+  function renderOverviewSideCards() {
+    const data = state.dashboard;
+    if (!data) return;
+    const { wifi, daemon, config } = data;
+
+    // Minimalist network detail card (wide layout only; hidden if all values empty)
+    const detailCard = $("ov-detail-card");
+    if (detailCard) {
+      const ip = wifi.connected ? wifi.ip_address : "";
+      const gw = wifi.connected ? wifi.gateway : "";
+      const currentNet = wifi.connected ? state.networks.find((n) => n.connected) : null;
+      const sec = currentNet ? (AUTH_LABELS[currentNet.auth_type] || "") : "";
+      const iface = wifi.connected ? (wifi.interface_name || "") : "";
+
+      const setRow = (rowId, valId, val) => {
+        const row = $(rowId);
+        const el = $(valId);
+        if (row && el) {
+          el.textContent = val || "";
+          row.hidden = !val;
+        }
+      };
+      setRow("ov-detail-ip-row", "ov-detail-ip", ip);
+      setRow("ov-detail-gw-row", "ov-detail-gw", gw);
+      setRow("ov-detail-sec-row", "ov-detail-sec", sec);
+      setRow("ov-detail-iface-row", "ov-detail-iface", iface);
+      detailCard.hidden = !(ip || gw || sec || iface);
+    }
+
+    // Minimalist daemon card (no prose; hidden when unconfigured and disabled)
+    const daemonCard = $("ov-daemon-card");
+    if (daemonCard) {
+      const hasTarget = Boolean(config.wifi_ssid);
+      const showCard = Boolean(config.auto_enabled || hasTarget);
+      daemonCard.hidden = !showCard;
+
+      const targetRow = $("ov-daemon-target-row");
+      const targetEl = $("ov-daemon-target");
+      if (targetRow && targetEl) {
+        targetEl.textContent = config.wifi_ssid || "";
+        targetRow.hidden = !hasTarget;
+      }
+
+      const pill = $("ov-daemon-pill");
+      if (pill) {
+        let text = "关闭";
+        let cls = "pill pill-muted";
+        if (config.auto_enabled && daemon?.running) {
+          if (!daemon.healthy) {
+            text = "异常";
+            cls = "pill pill-warn";
+          } else if (daemon.state === "online") {
+            text = "运行中";
+            cls = "pill pill-good";
+          } else if (daemon.state === "standby") {
+            text = "待机";
+            cls = "pill pill-accent";
+          } else if (daemon.state === "checking") {
+            text = "检测中";
+          } else if (daemon.state === "starting") {
+            text = "启动中";
+          } else {
+            text = "运行中";
+            cls = "pill pill-good";
+          }
+        }
+        pill.textContent = text;
+        pill.className = cls;
+      }
+    }
+  }
 
   // ---------- Toast ----------
   let toastTimer = null;
@@ -52,25 +193,136 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
   }
 
-  // ---------- Appearance ----------
+  // ---------- Appearance, Material & Window Controls ----------
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
+  const sysDarkQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
+  const THEME_LABELS = { system: "自动", light: "浅色", dark: "深色" };
+  const MAT_LABELS = { solid: "纯色", mica: "磨砂", glass: "玻璃" };
+
+  let currentThemeMode = (() => {
+    try { return localStorage.getItem("color-scheme") || "system"; } catch (_) { return "system"; }
+  })();
+  let currentMaterial = (() => {
+    try {
+      const m = localStorage.getItem("airpass-material");
+      return m === "mica" || m === "glass" ? m : "solid";
+    } catch (_) { return "solid"; }
+  })();
+  let currentWinControls = (() => {
+    try { return localStorage.getItem("airpass-win-controls") === "win" ? "win" : "mac"; } catch (_) { return "mac"; }
+  })();
+
+  function isDarkResolved() {
+    if (currentThemeMode === "dark") return true;
+    if (currentThemeMode === "light") return false;
+    return Boolean(sysDarkQuery?.matches);
+  }
+
+  function syncNativeMaterial() {
+    if (!invoke) return;
+    invoke("set_window_material", {
+      material: currentMaterial,
+      dark: isDarkResolved(),
+    }).catch(() => {});
+  }
+
+  function updateAppearanceSummary() {
+    const icon = $("appearance-icon");
+    const summary = $("appearance-summary");
+    if (icon) icon.textContent = isDarkResolved() ? "☾" : "☀";
+    if (summary) summary.textContent = `${THEME_LABELS[currentThemeMode] || "自动"} · ${MAT_LABELS[currentMaterial] || "纯色"}`;
+  }
+
   function applyTheme(mode) {
-    if (mode === "light" || mode === "dark") {
-      metaScheme.content = mode;
-      try { localStorage.setItem("color-scheme", mode); } catch (_) {}
+    currentThemeMode = mode === "light" || mode === "dark" ? mode : "system";
+    if (currentThemeMode === "light" || currentThemeMode === "dark") {
+      metaScheme.content = currentThemeMode;
+      try { localStorage.setItem("color-scheme", currentThemeMode); } catch (_) {}
     } else {
       metaScheme.content = "light dark";
       try { localStorage.removeItem("color-scheme"); } catch (_) {}
     }
-    const r = document.querySelector(`input[name="theme_mode"][value="${mode}"]`);
+    const r = document.querySelector(`input[name="theme_mode"][value="${currentThemeMode}"]`);
+    if (r) r.checked = true;
+    updateAppearanceSummary();
+    syncNativeMaterial();
+  }
+
+  function applyMaterial(mat) {
+    currentMaterial = mat === "mica" || mat === "glass" ? mat : "solid";
+    document.documentElement.dataset.material = currentMaterial;
+    try { localStorage.setItem("airpass-material", currentMaterial); } catch (_) {}
+    const r = document.querySelector(`input[name="material_mode"][value="${currentMaterial}"]`);
+    if (r) r.checked = true;
+    updateAppearanceSummary();
+    syncNativeMaterial();
+  }
+
+  function applyWinControls(style) {
+    currentWinControls = style === "win" ? "win" : "mac";
+    document.documentElement.dataset.winControls = currentWinControls;
+    try { localStorage.setItem("airpass-win-controls", currentWinControls); } catch (_) {}
+    const r = document.querySelector(`input[name="win_controls"][value="${currentWinControls}"]`);
     if (r) r.checked = true;
   }
-  applyTheme((() => {
-    try { return localStorage.getItem("color-scheme") || "system"; } catch (_) { return "system"; }
-  })());
+
+  applyTheme(currentThemeMode);
+  applyMaterial(currentMaterial);
+  applyWinControls(currentWinControls);
+
+  sysDarkQuery?.addEventListener?.("change", () => {
+    if (currentThemeMode === "system") {
+      updateAppearanceSummary();
+      syncNativeMaterial();
+    }
+  });
+
   document.querySelectorAll('input[name="theme_mode"]').forEach((r) => {
     r.addEventListener("change", () => applyTheme(r.value));
   });
+  document.querySelectorAll('input[name="material_mode"]').forEach((r) => {
+    r.addEventListener("change", () => applyMaterial(r.value));
+  });
+  document.querySelectorAll('input[name="win_controls"]').forEach((r) => {
+    r.addEventListener("change", () => applyWinControls(r.value));
+  });
+
+  // Appearance Popover toggle & light dismiss
+  const popTrigger = $("appearance-trigger");
+  const popEl = $("appearance-popover");
+  function setPopoverOpen(open) {
+    if (!popEl || !popTrigger) return;
+    popEl.hidden = !open;
+    popTrigger.setAttribute("aria-expanded", String(open));
+  }
+  popTrigger?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setPopoverOpen(popEl.hidden);
+  });
+  popEl?.addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", () => {
+    if (popEl && !popEl.hidden) setPopoverOpen(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && popEl && !popEl.hidden) setPopoverOpen(false);
+  });
+
+  // Auto-open Advanced card in wide mode (keep collapsed on compact window unless user opened it)
+  const advDetails = $("settings-advanced");
+  let userToggledAdvCompact = false;
+  function syncAdvancedOpenState() {
+    if (!advDetails) return;
+    if (wideQuery?.matches) {
+      advDetails.open = true;
+    } else if (!userToggledAdvCompact) {
+      advDetails.open = false;
+    }
+  }
+  advDetails?.addEventListener("toggle", () => {
+    if (!wideQuery?.matches) userToggledAdvCompact = advDetails.open;
+  });
+  wideQuery?.addEventListener?.("change", syncAdvancedOpenState);
+  syncAdvancedOpenState();
 
   // ---------- Window Controls ----------
   function doWindowAction(action) {
@@ -89,6 +341,9 @@
   $("win-close")?.addEventListener("click", () => doWindowAction("close"));
   $("win-min")?.addEventListener("click", () => doWindowAction("minimize"));
   $("win-max")?.addEventListener("click", () => doWindowAction("toggle-maximize"));
+  $("win-close-alt")?.addEventListener("click", () => doWindowAction("close"));
+  $("win-min-alt")?.addEventListener("click", () => doWindowAction("minimize"));
+  $("win-max-alt")?.addEventListener("click", () => doWindowAction("toggle-maximize"));
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "q") {
       e.preventDefault();
@@ -443,6 +698,12 @@
 
   async function handleAuthResult(res, ssid, options = {}) {
     updateAuthFallback(res, ssid);
+    if (ssid && res) {
+      const shortLabel = res.ok
+        ? (res.protocol ? "认证成功" : "已连接")
+        : (res.status === "need-credentials" ? "待配置" : (res.label?.length <= 6 ? res.label : "认证失败"));
+      recordActivity(ssid, shortLabel, res.severity || (res.ok ? "good" : "warn"));
+    }
     if (res.status === "need-credentials" && ssid) {
       const currentInputSsid = $("in-ssid").value.trim();
       const requestChanged = options.profileRequest != null && options.profileRequest !== state.profileRequest;
@@ -602,6 +863,25 @@
     updateSsidDatalist();
     renderFallbackCard();
     renderWifiList();
+    renderOverviewSideCards();
+
+    if (data.last_result_ts > 0 && data.last_result_ts !== state.lastSeededTs && data.last_result_summary && !state.activities.length) {
+      state.lastSeededTs = data.last_result_ts;
+      const tsMs = data.last_result_ts < 1e12 ? data.last_result_ts * 1000 : data.last_result_ts;
+      const targetName = config.wifi_ssid || wifi.ssid || "认证";
+      const isOk = /成功|正常|在线/.test(data.last_result_summary);
+      const shortStatus = data.last_result_summary.length > 8
+        ? (isOk ? "认证成功" : "认证异常")
+        : data.last_result_summary;
+      recordActivity(targetName, shortStatus, isOk ? "good" : "warn", tsMs);
+    }
+
+    if (wifi.connected && wifi.ssid) {
+      const stText = check.online ? "在线" : (needsAuth ? "需认证" : "离线");
+      recordActivity(wifi.ssid, stText, check.severity || "muted");
+    } else if (wifi.available && state.activities.length) {
+      recordActivity("Wi-Fi", "未连接", "muted");
+    }
   }
 
   function renderWifiList() {
@@ -625,8 +905,8 @@
       const icon = document.createElement("div");
       icon.className = "wifi-icon";
       icon.innerHTML = `<svg viewBox="0 0 20 20" fill="none">
-        <path d="M3.5 8.5C7.1 5.2 12.9 5.2 16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="${net.signal >= 65 ? 1 : 0.22}"/>
-        <path d="M6.3 11.6C8.4 9.7 11.6 9.7 13.7 11.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="${net.signal >= 35 ? 1 : 0.22}"/>
+        <path d="M3.5 8.5C7.1 5.2 12.9 5.2 16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="${net.signal >= 65 ? 1 : 0.32}"/>
+        <path d="M6.3 11.6C8.4 9.7 11.6 9.7 13.7 11.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="${net.signal >= 35 ? 1 : 0.32}"/>
         <circle cx="10" cy="14.7" r="1.4" fill="currentColor"/>
       </svg>`;
 
@@ -672,7 +952,7 @@
         }
 
         const disc = document.createElement("button");
-        disc.className = "row-ghost-btn";
+        disc.className = "row-ghost-btn warn";
         disc.type = "button";
         disc.textContent = "断开";
         disc.disabled = Boolean(state.connectingSsid);
@@ -744,6 +1024,7 @@
       state.scanError = res.error || "";
       updateSsidDatalist();
       renderWifiList();
+      renderOverviewSideCards();
     } catch (e) {
       state.scanError = String(e);
       renderWifiList();
@@ -804,8 +1085,10 @@
 
   async function doDisconnectWifi() {
     if (!invoke) return;
+    const prevSsid = state.dashboard?.wifi?.ssid || "Wi-Fi";
     try {
       const msg = await invoke("disconnect_wifi");
+      recordActivity(prevSsid, "已断开", "muted");
       showToast(msg, "muted");
       await refreshDashboard();
       await rescanWifi(false);
@@ -917,7 +1200,7 @@
   async function doExportDiagnostics() {
     if (!invoke || state.diagBusy) return;
     state.diagBusy = true;
-    const triggers = [$("btn-fallback-diag"), $("btn-export-diag")].filter(Boolean);
+    const triggers = [$("btn-fallback-diag"), $("btn-export-diag"), $("ov-tool-diag")].filter(Boolean);
     triggers.forEach((b) => { b.disabled = true; });
     showToast("正在采集脱敏诊断信息…", "muted");
     try {
@@ -1116,16 +1399,28 @@
   $("btn-open-wifi").addEventListener("click", () => invoke?.("open_external", { target: "wifi-settings" }));
 
   $("hero-info")?.addEventListener("click", (e) => {
+    if (wideQuery?.matches) return;
     const ip = state.dashboard?.wifi?.ip_address;
     if (!ip) return;
-    if (e.target === $("ov-net-detail") && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(ip).then(() => showToast(`已复制 ${ip}`, "good")).catch(() => {});
+    if (e.target === $("ov-net-detail")) {
+      copyText(ip);
       return;
     }
     state.showNetDetail = !state.showNetDetail;
     const el = $("ov-net-detail");
     if (el) el.hidden = !state.showNetDetail || !el.textContent;
   });
+
+  $("ov-detail-ip-row")?.addEventListener("click", () => {
+    copyText(state.dashboard?.wifi?.ip_address);
+  });
+  $("ov-detail-gw-row")?.addEventListener("click", () => {
+    copyText(state.dashboard?.wifi?.gateway);
+  });
+
+  $("ov-tool-diag")?.addEventListener("click", doExportDiagnostics);
+  $("ov-tool-log")?.addEventListener("click", () => invoke?.("open_external", { target: "log-file" }));
+  $("ov-tool-wifi")?.addEventListener("click", () => invoke?.("open_external", { target: "wifi-settings" }));
 
   // ---------- Startup ----------
   if (invoke) {
