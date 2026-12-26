@@ -60,6 +60,14 @@
           </span>
           <span>设置</span>
         </button>
+        <button class="nav-item" data-page="updates" type="button">
+          <span class="nav-badge badge-update" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16.8 8A7 7 0 0 0 4.2 6L3 8m0-4v4h4M3.2 12a7 7 0 0 0 12.6 2l1.2-2m0 4v-4h-4"/>
+            </svg>
+          </span>
+          <span>软件更新</span><span id="update-dot" aria-label="有新版本" hidden></span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -267,6 +275,37 @@
             <button class="btn btn-secondary" id="btn-test-conn" type="button">立即认证</button>
           </div>
         </section>
+        <section class="page" id="page-updates">
+          <div class="group-card">
+            <div class="setting-row">
+              <div class="update-product">
+                <div class="app-icon" aria-hidden="true">
+                  <svg viewBox="0 0 36 36" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round">
+                    <path d="M7.5 16.5C13.3 11.2 22.7 11.2 28.5 16.5M11.6 21.1C15.1 17.9 20.9 17.9 24.4 21.1"/>
+                    <circle cx="18" cy="25.6" r="2.3" fill="white" stroke="none"/>
+                  </svg>
+                </div>
+                <div><strong class="brand-name">AirPass</strong><div class="update-caption" id="app-version"></div></div>
+              </div>
+              <button class="btn btn-tinted btn-sm" id="check-update" type="button" disabled>检查更新</button>
+            </div>
+            <div class="setting-row">
+              <div><label for="auto-update">自动检查更新</label><div class="update-caption">联网后每天检查一次，安装前会征求确认。</div></div>
+              <label class="apple-switch"><input type="checkbox" id="auto-update" role="switch" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="setting-row">
+              <span id="update-message" role="status">正在读取版本信息…</span>
+              <button class="btn btn-primary btn-sm" id="apply-update" type="button" hidden>立即更新</button>
+            </div>
+          </div>
+          <div class="group-card">
+            <div class="setting-row">
+              <div><span class="row-label">回退到上一版本</span><div class="update-caption" id="rollback-message"></div></div>
+              <button class="btn btn-secondary btn-sm" id="revert-update" type="button" disabled>回退</button>
+            </div>
+          </div>
+          <button class="ghost-action" id="release-history" type="button">在 GitHub 查看版本记录 ↗</button>
+        </section>
       </main>
     </div>
   </div>
@@ -331,6 +370,16 @@
     </div>
   </dialog>
 
+  <dialog class="wifi-sheet" id="update-dialog" aria-labelledby="update-title">
+    <div class="sheet-form">
+      <h2 class="sheet-title" id="update-title"></h2>
+      <div id="update-detail" role="status"></div>
+      <div class="sheet-actions">
+        <button class="btn btn-secondary btn-sm" id="cancel-update" type="button">取消</button>
+        <button class="btn btn-primary btn-sm" id="confirm-update" type="button"></button>
+      </div>
+    </div>
+  </dialog>
   <script src="app.js"></script>
 </body>
 </html>

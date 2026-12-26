@@ -76,6 +76,46 @@ jobs:
           "$sha  AirPass-$ver-win64.zip" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
           Write-Output "Built $zipPath ($sha)"
 
+      - name: Install the Tauri CLI for signed releases
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: npm install --prefix "$env:RUNNER_TEMP/tauri-cli" --no-audit --no-fund @tauri-apps/cli@2.13.1
+
+      - name: Build signed Windows installer
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          AIRPASS_UPDATER_PUBKEY: ${{ vars.AIRPASS_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:AIRPASS_UPDATER_PUBKEY -or !$env:TAURI_SIGNING_PRIVATE_KEY) {
+            throw "Configure the updater public key and signing secret before tagging a release"
+          }
+          $overlay = @{
+            bundle = @{ active = $true; createUpdaterArtifacts = $true }
+            plugins = @{ updater = @{ pubkey = $env:AIRPASS_UPDATER_PUBKEY.Trim() } }
+          }
+          $config = "$env:RUNNER_TEMP/installer.json"
+          $overlay | ConvertTo-Json -Depth 5 | Set-Content $config -Encoding utf8
+          & "$env:RUNNER_TEMP/tauri-cli/node_modules/.bin/tauri.cmd" build --ci --bundles nsis --config $config -- --locked
+          if ($LASTEXITCODE) { throw "Installer build failed" }
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $exe = "AirPass-$ver-setup.exe"
+          $built = Get-Item "src-tauri/target/release/bundle/nsis/AirPass_${ver}_x64-setup.exe"
+          Copy-Item $built.FullName "dist/$exe"
+          Copy-Item "$($built.FullName).sig" "dist/$exe.sig"
+          $signature = (Get-Content "dist/$exe.sig" -Raw).Trim()
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/$tag/$exe"
+          $manifest = @{
+            version = $ver
+            platforms = @{ 'windows-x86_64' = @{ url = $url; signature = $signature } }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content dist/latest.json -Encoding utf8
+          $sha = (Get-FileHash "dist/$exe" -Algorithm SHA256).Hash.ToLower()
+          "$sha  $exe" | Add-Content dist/SHA256SUMS.txt -Encoding ascii
+          python scripts/probe_checks.py src-tauri/target/release/airpass.exe
+
       - name: Publish a new release for the tested tag
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
@@ -89,4 +129,7 @@ jobs:
           }
           $zip = Get-Item "dist/AirPass-*-win64.zip"
           $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/$tag/SHA256SUMS.txt"
-          gh release create $tag $zip.FullName dist/SHA256SUMS.txt --verify-tag --title "AirPass $tag" --generate-notes --notes "Windows x64 · [SHA-256 校验文件]($url)"
+          $exe = "dist/AirPass-$($tag.TrimStart('v'))-setup.exe"
+          $flags = @()
+          if ($tag.Contains('-')) { $flags += '--prerelease' }
+          gh release create $tag $zip.FullName $exe "$exe.sig" dist/latest.json dist/SHA256SUMS.txt --verify-tag --title "AirPass $tag" --generate-notes --notes "Windows x64 · 安装版支持应用内更新和回退，ZIP 为便携版。 [SHA-256 校验文件]($url)" @flags

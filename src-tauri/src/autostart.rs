@@ -374,6 +374,10 @@ pub async fn run_daemon_loop() -> i32 {
     let mut backoff = 8u64;
 
     loop {
+        #[cfg(windows)]
+        if crypto::is_mutex_held(&crate::updates::update_mutex()) {
+            return 0;
+        }
         let cfg = match Config::load() {
             Ok(c) => c,
             Err(e) => {

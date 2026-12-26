@@ -217,6 +217,15 @@
   .nav-badge svg { width: 15px; height: 15px; }
   .badge-blue { background: linear-gradient(180deg, #32a0ff, #007aff); }
   .badge-gray { background: linear-gradient(180deg, #98989f, #7c7c82); }
+  .badge-update { background: linear-gradient(180deg, #56c8c0, #189c9c); }
+  #update-dot { margin-left: auto; width: 7px; height: 7px; border-radius: 50%; background: var(--bad-dot); }
+  .update-product { display: flex; gap: 12px; align-items: center; padding: 5px 0; }
+  .update-product .app-icon { width: 42px; height: 42px; border-radius: 11px; }
+  .update-product svg { width: 27px; height: 27px; }
+  .update-caption, #update-message, #update-detail { color: var(--text-secondary); line-height: 1.55; }
+  .update-caption { margin-top: 3px; font-size: 12px; }
+  #apply-update[hidden], #btn-header-refresh[hidden] { display: none; }
+  #release-history { align-self: flex-start; margin-left: 12px; }
   .nav-item.active .nav-badge { background: rgba(255, 255, 255, 0.22); }
 
   .sidebar-footer {

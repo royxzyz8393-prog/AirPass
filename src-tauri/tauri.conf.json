@@ -29,10 +29,25 @@
   },
   "bundle": {
     "active": false,
+    "windows": {
+      "allowDowngrades": true,
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/royxzyz8393-prog/AirPass/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
   }
 }

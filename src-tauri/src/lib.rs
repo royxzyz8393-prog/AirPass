@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod diagnostics;
 pub mod drcom;
 pub mod protocols;
+mod updates;
 pub mod wifi;
 
 use config::{Config, NetworkProfile};
@@ -773,8 +774,20 @@ fn window_action(window: tauri::WebviewWindow, action: String) -> Result<(), Str
     }
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 pub fn run_gui() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
@@ -796,13 +809,7 @@ pub fn run_gui() {
                 .tooltip("AirPass")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
+                    "show" => show_main_window(app),
                     "disconnect" => {
                         let app_clone = app.clone();
                         std::thread::spawn(move || {
@@ -829,9 +836,7 @@ pub fn run_gui() {
                             if visible && !minimized {
                                 let _ = win.hide();
                             } else {
-                                let _ = win.unminimize();
-                                let _ = win.show();
-                                let _ = win.set_focus();
+                                show_main_window(app);
                             }
                         }
                     }
@@ -841,6 +846,9 @@ pub fn run_gui() {
                 builder = builder.icon(icon.clone());
             }
             let _tray = builder.build(app)?;
+            if let Err(err) = updates::resume_daemon() {
+                config::append_log("ERROR", &err);
+            }
 
             // 原生 WlanRegisterNotification：Wi-Fi 切换时推送到前端并同步托盘提示
             let app_handle = app.handle().clone();
@@ -860,6 +868,9 @@ pub fn run_gui() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates::update_status,
+            updates::check_update,
+            updates::install_update,
             window_action,
             get_dashboard,
             get_profile,
