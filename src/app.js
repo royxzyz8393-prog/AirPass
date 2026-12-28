@@ -39,10 +39,385 @@
     activities: [],
     lastActivityKey: "",
     lastSeededTs: 0,
+    hasScannedOnce: false,
+    skelTimer: null,
+    skelShownAt: 0,
+    skelVisible: false,
+    menuSsid: "",
+    menuAnchor: null,
+    popconfirmOk: null,
+    popconfirmAnchor: null,
   };
 
   const $ = (id) => document.getElementById(id);
   const wideQuery = window.matchMedia?.("(min-width: 1000px)");
+
+  // ---------- Playbook II.4: 300ms Delay / 500ms Min Hold Busy Helper ----------
+  function withDelayedBusy(task, { onShow, onHide, delayMs = 300, minMs = 500 }) {
+    let shown = false;
+    let shownAt = 0;
+    let hideTimer = null;
+    const delayTimer = setTimeout(() => {
+      shown = true;
+      shownAt = Date.now();
+      onShow?.();
+    }, delayMs);
+
+    const finish = () => {
+      clearTimeout(delayTimer);
+      if (!shown) return;
+      const elapsed = Date.now() - shownAt;
+      const wait = Math.max(0, minMs - elapsed);
+      if (wait > 0) {
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => onHide?.(), wait);
+      } else {
+        onHide?.();
+      }
+    };
+
+    return Promise.resolve().then(task).finally(finish);
+  }
+
+  function setBtnSpinner(btn, busy) {
+    if (!btn) return;
+    btn.classList.toggle("is-busy", busy);
+    btn.setAttribute("aria-busy", String(busy));
+    btn.disabled = busy;
+  }
+
+  function setDirtyIndicator(dirty) {
+    const el = $("save-status");
+    if (!el) return;
+    el.textContent = dirty ? "有未保存的更改" : "";
+    el.classList.toggle("is-dirty", Boolean(dirty));
+  }
+
+  function setEyeButtonState(btn, showing) {
+    if (!btn) return;
+    btn.classList.toggle("is-showing", showing);
+    btn.setAttribute("aria-pressed", String(showing));
+    const label = showing ? "隐藏密码" : "显示密码";
+    btn.setAttribute("aria-label", label);
+    btn.dataset.tip = label;
+  }
+
+  // ---------- Shared Floating Overlay Positioning (16px viewport margin) ----------
+  const VIEWPORT_MARGIN = 16;
+
+  function positionOverlay(panel, anchor, { preferred = "bottom", align = "end", gap = 6 } = {}) {
+    if (!panel || !anchor) return;
+    const a = anchor.getBoundingClientRect();
+    const p = panel.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    let left = align === "end"
+      ? a.right - p.width
+      : align === "center"
+        ? a.left + (a.width - p.width) / 2
+        : a.left;
+    left = Math.max(VIEWPORT_MARGIN, Math.min(vw - p.width - VIEWPORT_MARGIN, left));
+
+    const headerBottom = document.querySelector(".pane-header")?.getBoundingClientRect().bottom || 54;
+    const safeTop = Math.max(VIEWPORT_MARGIN, preferred === "tooltip" ? VIEWPORT_MARGIN : headerBottom + 6);
+    const spaceBelow = vh - VIEWPORT_MARGIN - (a.bottom + gap);
+    const spaceAbove = a.top - gap - safeTop;
+
+    let placeTop = preferred === "top";
+    if (preferred === "bottom" && spaceBelow < p.height && spaceAbove > spaceBelow) {
+      placeTop = true;
+    } else if (preferred === "top" && spaceAbove < p.height && spaceBelow > spaceAbove) {
+      placeTop = false;
+    }
+
+    let top = placeTop ? a.top - p.height - gap : a.bottom + gap;
+    top = Math.max(VIEWPORT_MARGIN, Math.min(vh - p.height - VIEWPORT_MARGIN, top));
+
+    panel.dataset.origin = placeTop ? "bottom" : "top";
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+  }
+
+  // ---------- Pure-Text Custom Tooltip (350ms group delay / 0ms warm switch / 400ms reset) ----------
+  const tooltipEl = $("app-tooltip");
+  let tipShowTimer = null;
+  let tipResetTimer = null;
+  let tipWarm = false;
+  let tipAnchor = null;
+
+  function resolveTooltipText(el) {
+    if (!el) return "";
+    if (el.dataset.tip) return el.dataset.tip;
+    if (el.matches?.(".wifi-name, .hero-title, .kv-val, .diag-path")) {
+      return el.scrollWidth > el.clientWidth + 1 ? (el.textContent || "").trim() : "";
+    }
+    return "";
+  }
+
+  function findTooltipTarget(node) {
+    if (!node || !(node instanceof Element)) return null;
+    const target = node.closest("[data-tip], .wifi-name, .hero-title, .kv-val, .diag-path");
+    if (!target) return null;
+    return resolveTooltipText(target) ? target : null;
+  }
+
+  function hideTooltip() {
+    clearTimeout(tipShowTimer);
+    tipShowTimer = null;
+    tipAnchor = null;
+    if (tooltipEl) {
+      tooltipEl.dataset.open = "false";
+      tooltipEl.setAttribute("aria-hidden", "true");
+    }
+    clearTimeout(tipResetTimer);
+    tipResetTimer = setTimeout(() => { tipWarm = false; }, 400);
+  }
+
+  function showTooltipFor(target, immediate = false) {
+    const text = resolveTooltipText(target);
+    if (!text || !tooltipEl) return;
+    if (target === tipAnchor && tooltipEl.dataset.open === "true") return;
+    clearTimeout(tipResetTimer);
+    clearTimeout(tipShowTimer);
+    tipAnchor = target;
+
+    const openNow = () => {
+      if (tipAnchor !== target) return;
+      if (rowMenuEl?.dataset.open === "true" || popconfirmEl?.dataset.open === "true") return;
+      tooltipEl.textContent = text;
+      tooltipEl.dataset.open = "true";
+      tooltipEl.setAttribute("aria-hidden", "false");
+      positionOverlay(tooltipEl, target, { preferred: "top", align: "center", gap: 7 });
+      tipWarm = true;
+    };
+
+    if (immediate || tipWarm) openNow();
+    else tipShowTimer = setTimeout(openNow, 350);
+  }
+
+  document.addEventListener("pointerover", (e) => {
+    if (e.pointerType === "touch") return;
+    const target = findTooltipTarget(e.target);
+    if (!target) {
+      if (tipAnchor) hideTooltip();
+      return;
+    }
+    if (target !== tipAnchor) showTooltipFor(target, false);
+  });
+  document.addEventListener("pointerout", (e) => {
+    if (!tipAnchor) return;
+    const next = findTooltipTarget(e.relatedTarget);
+    if (next !== tipAnchor) hideTooltip();
+  });
+  document.addEventListener("focusin", (e) => {
+    const target = findTooltipTarget(e.target);
+    if (target && e.target.matches?.(":focus-visible")) showTooltipFor(target, true);
+  });
+  document.addEventListener("focusout", () => {
+    if (tipAnchor) hideTooltip();
+  });
+  document.addEventListener("pointerdown", () => hideTooltip(), true);
+  document.addEventListener("scroll", () => hideTooltip(), true);
+
+  // ---------- macOS ••• Row Dropdown Menu & Anchored Popconfirm ----------
+  const rowMenuEl = $("wifi-row-menu");
+  const popconfirmEl = $("app-popconfirm");
+
+  function closeRowMenu() {
+    if (!rowMenuEl) return;
+    rowMenuEl.dataset.open = "false";
+    rowMenuEl.setAttribute("inert", "");
+    if (state.menuAnchor) {
+      const row = state.menuAnchor.closest(".wifi-item");
+      if (row) row.dataset.menuOpen = "false";
+      state.menuAnchor.setAttribute("aria-expanded", "false");
+    }
+    state.menuAnchor = null;
+    state.menuSsid = "";
+  }
+
+  function closePopconfirm(restoreFocus = false) {
+    if (!popconfirmEl) return;
+    const anchor = state.popconfirmAnchor;
+    popconfirmEl.dataset.open = "false";
+    popconfirmEl.setAttribute("inert", "");
+    state.popconfirmOk = null;
+    state.popconfirmAnchor = null;
+    if (restoreFocus && anchor?.isConnected) anchor.focus();
+  }
+
+  function createMenuItem(label, { check = false, tone = "", disabled = false, onClick } = {}) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `menu-item${tone ? ` is-${tone}` : ""}`;
+    btn.setAttribute("role", "menuitem");
+    btn.disabled = Boolean(disabled);
+    const txt = document.createElement("span");
+    txt.textContent = label;
+    btn.appendChild(txt);
+    if (check) {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", "0 0 16 16");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("class", "menu-check");
+      svg.setAttribute("aria-hidden", "true");
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      p.setAttribute("d", "M3.2 8.4l3.1 3.1 6.5-6.8");
+      p.setAttribute("stroke", "currentColor");
+      p.setAttribute("stroke-width", "2");
+      p.setAttribute("stroke-linecap", "round");
+      p.setAttribute("stroke-linejoin", "round");
+      svg.appendChild(p);
+      btn.appendChild(svg);
+    }
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onClick?.(btn);
+    });
+    return btn;
+  }
+
+  function openForgetPopconfirm(net, anchor) {
+    if (!popconfirmEl) return;
+    hideTooltip();
+    closeRowMenu();
+    $("popconfirm-title").textContent = `忽略“${net.ssid}”？`;
+    $("popconfirm-desc").textContent = "将删除已保存的 Wi-Fi 密码，下次连接需重新输入。";
+    state.popconfirmOk = () => doForgetWifi(net);
+    state.popconfirmAnchor = anchor;
+    popconfirmEl.removeAttribute("inert");
+    popconfirmEl.dataset.open = "true";
+    positionOverlay(popconfirmEl, anchor, { preferred: "bottom", align: "end", gap: 6 });
+    requestAnimationFrame(() => $("popconfirm-cancel")?.focus());
+  }
+
+  function openWifiMenu(net, anchor) {
+    if (!rowMenuEl || !anchor) return;
+    hideTooltip();
+    closePopconfirm(false);
+    if (state.menuAnchor === anchor && rowMenuEl.dataset.open === "true") {
+      closeRowMenu();
+      return;
+    }
+    closeRowMenu();
+
+    const items = [];
+    const busy = Boolean(state.connectingSsid);
+
+    if (!net.connected) {
+      items.push(createMenuItem("连接", {
+        disabled: busy,
+        onClick: () => {
+          closeRowMenu();
+          onClickConnectWifi(net);
+        },
+      }));
+    }
+
+    if (net.has_profile) {
+      items.push(createMenuItem("自动连接", {
+        check: Boolean(net.auto_connect),
+        disabled: busy,
+        onClick: () => {
+          closeRowMenu();
+          doToggleAutoConnect(net);
+        },
+      }));
+    }
+
+    if (net.connected && state.dashboard?.wifi?.ip_address) {
+      const ip = state.dashboard.wifi.ip_address;
+      items.push(createMenuItem("复制 IPv4", {
+        onClick: () => {
+          closeRowMenu();
+          copyText(ip);
+        },
+      }));
+    }
+
+    if (net.connected || net.has_profile) {
+      const divider = document.createElement("div");
+      divider.className = "menu-divider";
+      divider.setAttribute("role", "separator");
+      items.push(divider);
+    }
+
+    if (net.connected) {
+      items.push(createMenuItem("断开网络", {
+        tone: "warn",
+        disabled: busy,
+        onClick: () => {
+          closeRowMenu();
+          doDisconnectWifi();
+        },
+      }));
+    } else if (net.has_profile) {
+      items.push(createMenuItem("忽略此网络…", {
+        tone: "danger",
+        disabled: busy,
+        onClick: () => {
+          openForgetPopconfirm(net, anchor);
+        },
+      }));
+    }
+
+    if (!items.length) return;
+    rowMenuEl.replaceChildren(...items);
+    state.menuAnchor = anchor;
+    state.menuSsid = net.ssid;
+    anchor.setAttribute("aria-expanded", "true");
+    const row = anchor.closest(".wifi-item");
+    if (row) row.dataset.menuOpen = "true";
+
+    rowMenuEl.removeAttribute("inert");
+    rowMenuEl.dataset.open = "true";
+    positionOverlay(rowMenuEl, anchor, { preferred: "bottom", align: "end", gap: 6 });
+    requestAnimationFrame(() => rowMenuEl.querySelector(".menu-item:not(:disabled)")?.focus());
+  }
+
+  $("popconfirm-cancel")?.addEventListener("click", () => closePopconfirm(true));
+  $("popconfirm-ok")?.addEventListener("click", async () => {
+    const fn = state.popconfirmOk;
+    const btn = $("popconfirm-ok");
+    if (!fn) return;
+    setBtnSpinner(btn, true);
+    try {
+      await fn();
+    } finally {
+      setBtnSpinner(btn, false);
+      closePopconfirm(false);
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (rowMenuEl?.dataset.open === "true" && !e.target.closest?.("#wifi-row-menu") && !e.target.closest?.(".wifi-more-btn")) {
+      closeRowMenu();
+    }
+    if (popconfirmEl?.dataset.open === "true" && !e.target.closest?.("#app-popconfirm")) {
+      closePopconfirm(false);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (popconfirmEl?.dataset.open === "true") {
+        closePopconfirm(true);
+        return;
+      }
+      if (rowMenuEl?.dataset.open === "true") {
+        const prev = state.menuAnchor;
+        closeRowMenu();
+        prev?.focus();
+        return;
+      }
+      hideTooltip();
+    }
+  });
+  window.addEventListener("resize", () => {
+    closeRowMenu();
+    closePopconfirm(false);
+    hideTooltip();
+  });
 
   function formatTimeHHMM(tsMs = Date.now()) {
     const d = new Date(tsMs);
@@ -181,17 +556,45 @@
     }
   }
 
-  // ---------- Toast ----------
+  // ---------- Toast (with smooth exit, hover-pause & click-to-dismiss) ----------
   let toastTimer = null;
+  let toastRemaining = 0;
+  let toastStartedAt = 0;
+  const toastEl = $("toast");
+
+  function hideToast() {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    if (!toastEl) return;
+    toastEl.dataset.open = "false";
+    toastEl.setAttribute("aria-hidden", "true");
+  }
+
   function showToast(msg, severity = "good") {
-    const el = $("toast");
+    if (!toastEl) return;
     const dot = $("toast-dot");
     $("toast-msg").textContent = msg;
     dot.dataset.severity = severity || "muted";
-    el.hidden = false;
+    toastEl.dataset.open = "true";
+    toastEl.setAttribute("aria-hidden", "false");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
+    toastRemaining = 3600;
+    toastStartedAt = Date.now();
+    toastTimer = setTimeout(hideToast, toastRemaining);
   }
+
+  toastEl?.addEventListener("pointerenter", () => {
+    if (!toastTimer) return;
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    toastRemaining = Math.max(500, toastRemaining - (Date.now() - toastStartedAt));
+  });
+  toastEl?.addEventListener("pointerleave", () => {
+    if (toastEl.dataset.open !== "true" || toastTimer) return;
+    toastStartedAt = Date.now();
+    toastTimer = setTimeout(hideToast, toastRemaining);
+  });
+  toastEl?.addEventListener("click", hideToast);
 
   // ---------- Appearance, Material & Window Controls ----------
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
@@ -287,24 +690,35 @@
     r.addEventListener("change", () => applyWinControls(r.value));
   });
 
-  // Appearance Popover toggle & light dismiss
+  // Appearance Popover toggle & light dismiss (smooth trigger-origin open/exit)
   const popTrigger = $("appearance-trigger");
   const popEl = $("appearance-popover");
+  function isPopoverOpen() {
+    return popEl?.dataset.open === "true";
+  }
   function setPopoverOpen(open) {
     if (!popEl || !popTrigger) return;
-    popEl.hidden = !open;
+    if (open) {
+      closeRowMenu();
+      closePopconfirm(false);
+      popEl.removeAttribute("inert");
+      popEl.dataset.open = "true";
+    } else {
+      popEl.dataset.open = "false";
+      popEl.setAttribute("inert", "");
+    }
     popTrigger.setAttribute("aria-expanded", String(open));
   }
   popTrigger?.addEventListener("click", (e) => {
     e.stopPropagation();
-    setPopoverOpen(popEl.hidden);
+    setPopoverOpen(!isPopoverOpen());
   });
   popEl?.addEventListener("click", (e) => e.stopPropagation());
   document.addEventListener("click", () => {
-    if (popEl && !popEl.hidden) setPopoverOpen(false);
+    if (isPopoverOpen()) setPopoverOpen(false);
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && popEl && !popEl.hidden) setPopoverOpen(false);
+    if (e.key === "Escape" && isPopoverOpen()) setPopoverOpen(false);
   });
 
   // Auto-open Advanced card in wide mode (keep collapsed on compact window unless user opened it)
@@ -410,7 +824,13 @@
     updateMessage.textContent = "正在检查更新…";
     lastCheck = Date.now();
     try {
-      const version = await invoke("check_update");
+      const version = await withDelayedBusy(
+        () => invoke("check_update"),
+        {
+          onShow: () => setBtnSpinner(checkButton, true),
+          onHide: () => setBtnSpinner(checkButton, false),
+        },
+      );
       localStorage.setItem("update-check-time", String(lastCheck));
       localStorage.setItem("update-version", build.version);
       localStorage.setItem("update-offer", version || "");
@@ -503,8 +923,7 @@
     $("join-ssid").disabled = busy;
     $("join-password").disabled = busy;
     $("btn-join-cancel").disabled = busy;
-    $("btn-join-submit").disabled = busy;
-    $("btn-join-submit").textContent = busy ? "加入中…" : "加入";
+    setBtnSpinner($("btn-join-submit"), busy);
   }
 
   function openJoinDialog(net) {
@@ -517,7 +936,7 @@
     $("join-ssid-row").hidden = !isOther;
     $("join-password").value = "";
     $("join-password").type = "password";
-    $("btn-join-eye").textContent = "显示";
+    setEyeButtonState($("btn-join-eye"), false);
 
     if (isOther) {
       $("join-title").textContent = "加入其他网络";
@@ -549,7 +968,7 @@
     const inp = $("join-password");
     const isPwd = inp.type === "password";
     inp.type = isPwd ? "text" : "password";
-    $("btn-join-eye").textContent = isPwd ? "隐藏" : "显示";
+    setEyeButtonState($("btn-join-eye"), isPwd);
     inp.focus();
   });
 
@@ -644,6 +1063,7 @@
       const hasSaved = Boolean(state.dashboard?.config?.saved_ssids?.length);
       target.disabled = !hasSaved || state.saveBusy || state.targetBusy;
     }
+    setDirtyIndicator(state.profileDirty && Boolean(state.editingSsid));
   }
 
   function syncAutoConnectControl(config) {
@@ -675,6 +1095,7 @@
       ? (p.password_valid ? "已保存（留空不改）" : "需重新输入密码")
       : "输入认证密码";
     state.profileDirty = false;
+    setDirtyIndicator(false);
   }
 
   async function loadProfileForSsid(ssid, portalUrl) {
@@ -884,149 +1305,273 @@
     }
   }
 
+  function createWifiSvg(signal = 100, isConnected = false) {
+    return `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path d="M3.5 8.5C7.1 5.2 12.9 5.2 16.5 8.5" stroke="currentColor" stroke-width="${isConnected ? "1.95" : "1.8"}" stroke-linecap="round" opacity="${isConnected || signal >= 65 ? 1 : 0.3}"/>
+      <path d="M6.3 11.6C8.4 9.7 11.6 9.7 13.7 11.6" stroke="currentColor" stroke-width="${isConnected ? "1.95" : "1.8"}" stroke-linecap="round" opacity="${isConnected || signal >= 35 ? 1 : 0.3}"/>
+      <circle cx="10" cy="14.7" r="1.4" fill="currentColor"/>
+    </svg>`;
+  }
+
+  function createMoreIcon() {
+    return `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></svg>`;
+  }
+
+  function renderWifiSkeleton() {
+    const container = $("wifi-list");
+    if (!container) return;
+    container.setAttribute("aria-busy", "true");
+    const widths = ["w-sm", "", "w-lg", ""];
+    container.replaceChildren(...widths.map((cls) => {
+      const row = document.createElement("div");
+      row.className = "wifi-skeleton-row";
+      row.setAttribute("aria-hidden", "true");
+      row.innerHTML = `<div class="skel skel-circle"></div><div class="skel skel-line ${cls}"></div><div class="skel skel-pct"></div>`;
+      return row;
+    }));
+  }
+
+  function createWifiRow(net, savedPortalSet) {
+    const row = document.createElement("div");
+    const isConnecting = state.connectingSsid === net.ssid;
+    row.className = `wifi-item${net.connected ? " is-connected" : ""}${isConnecting ? " is-connecting" : ""}`;
+
+    const icon = document.createElement("div");
+    icon.className = "wifi-icon";
+    icon.innerHTML = createWifiSvg(net.signal, net.connected);
+
+    const main = document.createElement("div");
+    main.className = "wifi-main";
+    const nameRow = document.createElement("div");
+    nameRow.className = "wifi-name-row";
+    const name = document.createElement("span");
+    name.className = "wifi-name";
+    name.textContent = net.ssid;
+    nameRow.appendChild(name);
+    if (savedPortalSet.has(net.ssid)) {
+      const badge = document.createElement("span");
+      badge.className = "pill pill-accent";
+      badge.textContent = "已配置";
+      nameRow.appendChild(badge);
+    }
+    main.appendChild(nameRow);
+
+    if (net.connected) {
+      const sub = document.createElement("div");
+      sub.className = "wifi-substatus";
+      const dot = document.createElement("span");
+      dot.className = "wifi-subdot";
+      const label = document.createElement("span");
+      label.textContent = "已连接";
+      sub.append(dot, label);
+      main.appendChild(sub);
+    }
+
+    const right = document.createElement("div");
+    right.className = "wifi-right";
+
+    const actions = document.createElement("div");
+    actions.className = "wifi-row-actions";
+
+    if (net.connected) {
+      const disc = document.createElement("button");
+      disc.className = "btn btn-secondary btn-sm wifi-row-connect";
+      disc.type = "button";
+      disc.textContent = "断开";
+      disc.disabled = Boolean(state.connectingSsid);
+      disc.addEventListener("click", (e) => {
+        e.stopPropagation();
+        doDisconnectWifi();
+      });
+      actions.appendChild(disc);
+
+      const more = document.createElement("button");
+      more.className = "wifi-more-btn";
+      more.type = "button";
+      more.dataset.tip = "更多操作";
+      more.setAttribute("aria-label", `${net.ssid} 更多操作`);
+      more.setAttribute("aria-haspopup", "menu");
+      more.setAttribute("aria-expanded", "false");
+      more.innerHTML = createMoreIcon();
+      more.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openWifiMenu(net, more);
+      });
+      right.append(actions, more);
+    } else {
+      const connBtn = document.createElement("button");
+      connBtn.className = "btn btn-tinted btn-sm wifi-row-connect";
+      connBtn.type = "button";
+      connBtn.textContent = "连接";
+      if (isConnecting) setBtnSpinner(connBtn, true);
+      else connBtn.disabled = Boolean(state.connectingSsid);
+      connBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onClickConnectWifi(net);
+      });
+      actions.appendChild(connBtn);
+
+      if (net.has_profile) {
+        const more = document.createElement("button");
+        more.className = "wifi-more-btn";
+        more.type = "button";
+        more.dataset.tip = "更多操作";
+        more.setAttribute("aria-label", `${net.ssid} 更多操作`);
+        more.setAttribute("aria-haspopup", "menu");
+        more.setAttribute("aria-expanded", "false");
+        more.innerHTML = createMoreIcon();
+        more.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openWifiMenu(net, more);
+        });
+        actions.appendChild(more);
+      }
+      right.appendChild(actions);
+    }
+
+    const lockSlot = document.createElement("span");
+    lockSlot.className = "wifi-lock-slot";
+    if (net.secured) {
+      const lock = document.createElement("span");
+      lock.className = "wifi-lock";
+      lock.dataset.tip = AUTH_LABELS[net.auth_type] || "加密网络";
+      lock.innerHTML = `<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="3" y="6.2" width="8" height="5.8" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M4.8 6.2V4.5a2.2 2.2 0 1 1 4.4 0v1.7" stroke="currentColor" stroke-width="1.3"/></svg>`;
+      lockSlot.appendChild(lock);
+    }
+    right.appendChild(lockSlot);
+
+    const pct = document.createElement("span");
+    pct.className = "wifi-pct";
+    pct.textContent = `${net.signal}%`;
+    right.appendChild(pct);
+
+    row.append(icon, main, right);
+    return row;
+  }
+
   function renderWifiList() {
     const container = $("wifi-list");
-    container.innerHTML = "";
+    if (!container) return;
+    if (state.skelVisible && !state.networks.length) return;
+    container.setAttribute("aria-busy", "false");
+    closeRowMenu();
     const savedPortalSet = new Set(state.dashboard?.config?.saved_ssids || []);
     $("wifi-count").textContent = state.networks.length ? `${state.networks.length}` : "";
 
     if (!state.networks.length) {
-      const div = document.createElement("div");
-      div.className = "empty-hint";
-      div.textContent = state.scanError || "未发现附近网络";
-      container.appendChild(div);
+      if (!state.hasScannedOnce && state.scanBusy) return;
+      const isErr = Boolean(state.scanError);
+      const wrap = document.createElement("div");
+      wrap.className = "wifi-empty";
+      const iconWrap = document.createElement("div");
+      iconWrap.className = `empty-icon-wrap${isErr ? " is-error" : ""}`;
+      iconWrap.innerHTML = isErr
+        ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>`
+        : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M5 10.5a11 11 0 0 1 14 0M8.5 14a6 6 0 0 1 7 0"/><circle cx="12" cy="18" r="1.2" fill="currentColor"/><path d="M3 21L21 3"/></svg>`;
+      const title = document.createElement("div");
+      title.className = "empty-title";
+      title.textContent = isErr ? "无法扫描附近网络" : "未发现附近网络";
+      const desc = document.createElement("div");
+      desc.className = "empty-desc";
+      desc.textContent = isErr ? state.scanError : "请确认无线网卡已开启，或重新扫描";
+      const retry = document.createElement("button");
+      retry.className = "btn btn-primary btn-sm";
+      retry.type = "button";
+      retry.textContent = "重新扫描";
+      retry.addEventListener("click", () => rescanWifi(true));
+      wrap.append(iconWrap, title, desc, retry);
+      container.replaceChildren(wrap);
       return;
     }
 
-    for (const net of state.networks) {
-      const row = document.createElement("div");
-      row.className = "wifi-item";
+    const connected = state.networks.filter((n) => n.connected);
+    const known = state.networks.filter((n) => !n.connected && (n.has_profile || savedPortalSet.has(n.ssid)));
+    const others = state.networks.filter((n) => !n.connected && !n.has_profile && !savedPortalSet.has(n.ssid));
 
-      const icon = document.createElement("div");
-      icon.className = "wifi-icon";
-      icon.innerHTML = `<svg viewBox="0 0 20 20" fill="none">
-        <path d="M3.5 8.5C7.1 5.2 12.9 5.2 16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="${net.signal >= 65 ? 1 : 0.32}"/>
-        <path d="M6.3 11.6C8.4 9.7 11.6 9.7 13.7 11.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="${net.signal >= 35 ? 1 : 0.32}"/>
-        <circle cx="10" cy="14.7" r="1.4" fill="currentColor"/>
-      </svg>`;
-
-      const main = document.createElement("div");
-      main.className = "wifi-main";
-      const name = document.createElement("span");
-      name.className = "wifi-name";
-      name.textContent = net.ssid;
-      main.appendChild(name);
-      if (savedPortalSet.has(net.ssid)) {
-        const b = document.createElement("span");
-        b.className = "pill pill-accent";
-        b.textContent = "已配置";
-        main.appendChild(b);
-      }
-
-      const right = document.createElement("div");
-      right.className = "wifi-right";
-
-      if (net.secured) {
-        const lock = document.createElement("span");
-        lock.className = "wifi-lock";
-        lock.title = AUTH_LABELS[net.auth_type] || "加密网络";
-        lock.innerHTML = `<svg viewBox="0 0 14 14" fill="none"><rect x="3" y="6.2" width="8" height="5.8" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M4.8 6.2V4.5a2.2 2.2 0 1 1 4.4 0v1.7" stroke="currentColor" stroke-width="1.3"/></svg>`;
-        right.appendChild(lock);
-      }
-
-      const pct = document.createElement("span");
-      pct.className = "wifi-pct";
-      pct.textContent = `${net.signal}%`;
-      right.appendChild(pct);
-
-      if (net.connected) {
-        if (net.has_profile) {
-          const autoBtn = document.createElement("button");
-          autoBtn.className = `row-ghost-btn${net.auto_connect ? " active" : ""}`;
-          autoBtn.type = "button";
-          autoBtn.title = net.auto_connect ? "已开启自动连接（点击关闭）" : "点击开启自动连接";
-          autoBtn.textContent = "自动";
-          autoBtn.disabled = Boolean(state.connectingSsid);
-          autoBtn.addEventListener("click", () => doToggleAutoConnect(net));
-          right.appendChild(autoBtn);
-        }
-
-        const disc = document.createElement("button");
-        disc.className = "row-ghost-btn warn";
-        disc.type = "button";
-        disc.textContent = "断开";
-        disc.disabled = Boolean(state.connectingSsid);
-        disc.addEventListener("click", doDisconnectWifi);
-        right.appendChild(disc);
-
-        const b = document.createElement("span");
-        b.className = "pill pill-good";
-        b.textContent = "已连接";
-        right.appendChild(b);
-      } else {
-        if (net.has_profile) {
-          const autoBtn = document.createElement("button");
-          autoBtn.className = `row-ghost-btn${net.auto_connect ? " active" : ""}`;
-          autoBtn.type = "button";
-          autoBtn.title = net.auto_connect ? "已开启自动连接（点击关闭）" : "点击开启自动连接";
-          autoBtn.textContent = "自动";
-          autoBtn.disabled = Boolean(state.connectingSsid);
-          autoBtn.addEventListener("click", () => doToggleAutoConnect(net));
-          right.appendChild(autoBtn);
-
-          const fgt = document.createElement("button");
-          fgt.className = "row-ghost-btn danger";
-          fgt.type = "button";
-          fgt.textContent = "忽略";
-          fgt.disabled = Boolean(state.connectingSsid);
-          fgt.addEventListener("click", () => doForgetWifi(net));
-          right.appendChild(fgt);
-        }
-
-        const btn = document.createElement("button");
-        btn.className = "btn btn-tinted btn-sm";
-        btn.type = "button";
-        const isConnecting = state.connectingSsid === net.ssid;
-        btn.disabled = Boolean(state.connectingSsid);
-        btn.textContent = isConnecting ? "连接中…" : "连接";
-        btn.addEventListener("click", () => onClickConnectWifi(net));
-        right.appendChild(btn);
-      }
-
-      row.append(icon, main, right);
-      container.appendChild(row);
+    const nodes = [];
+    for (const net of connected) {
+      nodes.push(createWifiRow(net, savedPortalSet));
     }
+    if (known.length) {
+      const label = document.createElement("div");
+      label.className = "wifi-section-label";
+      label.textContent = "已知网络";
+      nodes.push(label);
+      for (const net of known) {
+        nodes.push(createWifiRow(net, savedPortalSet));
+      }
+    }
+    if (others.length) {
+      const label = document.createElement("div");
+      label.className = "wifi-section-label";
+      label.textContent = "其他网络";
+      nodes.push(label);
+      for (const net of others) {
+        nodes.push(createWifiRow(net, savedPortalSet));
+      }
+    }
+    container.replaceChildren(...nodes);
   }
 
   // ---------- IPC ----------
   async function refreshDashboard() {
     if (!invoke) return;
     const request = ++state.dashboardRequest;
-    $("btn-header-refresh").classList.add("spinning");
+    const refreshBtn = $("btn-header-refresh");
     try {
-      const data = await invoke("get_dashboard");
+      const data = await withDelayedBusy(
+        () => invoke("get_dashboard"),
+        {
+          onShow: () => refreshBtn?.classList.add("spinning"),
+          onHide: () => refreshBtn?.classList.remove("spinning"),
+        },
+      );
       if (request !== state.dashboardRequest) return;
       renderDashboard(data);
       return data.check;
     } catch (err) {
       if (request === state.dashboardRequest) showToast(String(err), "bad");
-    } finally {
-      if (request === state.dashboardRequest) $("btn-header-refresh").classList.remove("spinning");
     }
   }
 
   async function rescanWifi(active = true) {
     if (!invoke || state.scanBusy) return;
     state.scanBusy = true;
+    const showSkel = !state.hasScannedOnce && !state.networks.length;
+    if (showSkel) {
+      clearTimeout(state.skelTimer);
+      state.skelTimer = setTimeout(() => {
+        if (!state.hasScannedOnce && !state.networks.length) {
+          state.skelVisible = true;
+          state.skelShownAt = Date.now();
+          renderWifiSkeleton();
+        }
+      }, 300);
+    }
     try {
       const res = await invoke("scan_wifi", { active });
       state.networks = res.networks || [];
       state.scanError = res.error || "";
+      state.hasScannedOnce = true;
       updateSsidDatalist();
-      renderWifiList();
-      renderOverviewSideCards();
+      const finishRender = () => {
+        state.skelVisible = false;
+        renderWifiList();
+        renderOverviewSideCards();
+      };
+      clearTimeout(state.skelTimer);
+      if (state.skelVisible) {
+        const wait = Math.max(0, 500 - (Date.now() - state.skelShownAt));
+        if (wait > 0) setTimeout(finishRender, wait);
+        else finishRender();
+      } else {
+        finishRender();
+      }
     } catch (e) {
       state.scanError = String(e);
+      state.hasScannedOnce = true;
+      clearTimeout(state.skelTimer);
+      state.skelVisible = false;
       renderWifiList();
     } finally {
       state.scanBusy = false;
@@ -1142,11 +1687,16 @@
     state.busy = true;
     const btn = $("btn-connect-now");
     btn.disabled = true;
-    btn.textContent = "处理中…";
     const startProfileRequest = state.profileRequest;
     try {
       const ssid = state.dashboard?.wifi?.ssid || state.dashboard?.config?.wifi_ssid || "";
-      const res = await invoke("connect_and_login", { ssid });
+      const res = await withDelayedBusy(
+        () => invoke("connect_and_login", { ssid }),
+        {
+          onShow: () => setBtnSpinner(btn, true),
+          onHide: () => setBtnSpinner(btn, false),
+        },
+      );
       const tag = res.protocol ? `（${res.protocol}）` : "";
       showToast(res.ok ? `${res.label}${tag}` : (res.reason || res.label), res.severity);
       await handleAuthResult(res, ssid, { profileRequest: startProfileRequest });
@@ -1245,10 +1795,18 @@
     };
     state.saveBusy = true;
     syncSaveAndTargetControls();
+    const saveBtn = $("btn-save");
     try {
-      await invoke("save_settings", { payload });
+      await withDelayedBusy(
+        () => invoke("save_settings", { payload }),
+        {
+          onShow: () => setBtnSpinner(saveBtn, true),
+          onHide: () => setBtnSpinner(saveBtn, false),
+        },
+      );
       if (request === state.profileRequest) {
         state.profileDirty = false;
+        setDirtyIndicator(false);
         if (payload.password && $("in-password").value === payload.password) {
           $("in-password").value = "";
           $("in-password").placeholder = "已保存（留空不改）";
@@ -1306,11 +1864,20 @@
     "in-custom-user",
     "in-custom-pass",
   ].forEach((id) => {
-    $(id)?.addEventListener("input", () => { state.profileDirty = true; });
+    $(id)?.addEventListener("input", () => {
+      state.profileDirty = true;
+      setDirtyIndicator(Boolean(state.editingSsid));
+    });
   });
-  $("in-portal-auth")?.addEventListener("change", () => { state.profileDirty = true; });
+  $("in-portal-auth")?.addEventListener("change", () => {
+    state.profileDirty = true;
+    setDirtyIndicator(Boolean(state.editingSsid));
+  });
   document.querySelectorAll('input[name="wifi_mode"]').forEach((r) => {
-    r.addEventListener("change", () => { state.profileDirty = true; });
+    r.addEventListener("change", () => {
+      state.profileDirty = true;
+      setDirtyIndicator(Boolean(state.editingSsid));
+    });
   });
 
   $("in-ssid").addEventListener("input", () => {
@@ -1327,10 +1894,21 @@
     if (!invoke) return;
     const ssid = $("in-ssid").value.trim();
     const request = state.profileRequest;
+    const probeBtn = $("btn-probe-inline");
     try {
-      const res = await invoke("probe_portal_cmd", { ssid: ssid || null });
+      const res = await withDelayedBusy(
+        () => invoke("probe_portal_cmd", { ssid: ssid || null }),
+        {
+          onShow: () => setBtnSpinner(probeBtn, true),
+          onHide: () => setBtnSpinner(probeBtn, false),
+        },
+      );
       if (request !== state.profileRequest || ssid !== state.editingSsid) return;
-      if (res.ok && res.url) $("in-portal").value = res.url;
+      if (res.ok && res.url) {
+        $("in-portal").value = res.url;
+        state.profileDirty = true;
+        setDirtyIndicator(true);
+      }
       showToast(res.label, res.severity);
     } catch (e) {
       showToast(String(e), "bad");
@@ -1341,7 +1919,8 @@
     const inp = $("in-password");
     const isPwd = inp.type === "password";
     inp.type = isPwd ? "text" : "password";
-    $("btn-toggle-pwd").textContent = isPwd ? "隐藏" : "显示";
+    setEyeButtonState($("btn-toggle-pwd"), isPwd);
+    inp.focus();
   });
 
   $("target-ssid").addEventListener("change", async (e) => {
