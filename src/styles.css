@@ -862,7 +862,7 @@
   .overview-side {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
   }
   .detail-card,
   .daemon-card,
@@ -942,7 +942,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 8px 8px;
+    padding: 7px 8px;
     border-radius: var(--radius-inner);
     position: relative;
     transition: background 0.12s ease;
@@ -2124,7 +2124,8 @@
     .hero-card {
       flex-direction: column;
       align-items: stretch;
-      gap: 14px;
+      gap: 12px;
+      padding: 16px 18px;
     }
     .hero-card .btn { width: 100%; }
     .hero-info { cursor: default; }
