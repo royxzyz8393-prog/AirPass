@@ -73,6 +73,8 @@ pub(crate) fn is_auth_http_status_error(reason: &str) -> bool {
     reason.starts_with("认证页返回 HTTP 401") || reason.starts_with("认证页返回 HTTP 511")
 }
 
+const PORTAL_UNREACHABLE: &str = "暂时无法连接认证页，请检查 Wi-Fi 后重试。";
+
 /// 只跟随页面读取的跳转。每一跳按实际目标重新应用 TLS 策略，不自动重发登录请求。
 pub(crate) async fn fetch_portal(
     cfg: &crate::config::Config,
@@ -91,7 +93,13 @@ pub(crate) async fn fetch_portal(
             return Err("认证页发生循环跳转".into());
         }
         let client = build_http_client(cfg, cfg.request_timeout, cfg.tls_insecure_for(&url))?;
-        let mut response = client.get(&url).send().await.map_err(|e| e.to_string())?;
+        let mut response = client.get(&url).send().await.map_err(|e| {
+            if e.is_connect() || e.is_timeout() {
+                PORTAL_UNREACHABLE.to_owned()
+            } else {
+                e.to_string()
+            }
+        })?;
         let status = response.status();
         let headers = std::mem::take(response.headers_mut());
         let ct = headers

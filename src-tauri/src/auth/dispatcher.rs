@@ -14,6 +14,7 @@ use crate::drcom;
 use crate::protocols::{self, ProtocolOutcome};
 use crate::wifi;
 use std::sync::Mutex;
+use tokio::time::{sleep, sleep_until, Duration, Instant};
 
 fn finish_protocol_outcome(
     out: ProtocolOutcome,
@@ -263,6 +264,40 @@ fn network_changed() -> AuthResult {
     }
 }
 
+async fn wait_for_ipv4(
+    ssid: &str,
+    deadline: Instant,
+    mut snapshot: impl FnMut() -> wifi::WifiSnapshot,
+    emit: &(dyn Fn(&str, &str) + Send + Sync),
+) -> Result<(), Box<AuthResult>> {
+    let mut waiting = false;
+    loop {
+        let snap = snapshot();
+        if !snap.is_connected_to(ssid) {
+            return Err(Box::new(network_changed()));
+        }
+        // Win32 快照已将 0.0.0.0 转为空串。自动分配的链路本地地址不能用于校园网认证。
+        if !snap.ip_address.is_empty()
+            && !snap.ip_address.starts_with("169.254.")
+            && !snap.gateway.is_empty()
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Box::new(AuthResult {
+                label: "获取网络地址超时".into(),
+                reason: "Wi-Fi 已连接，但未获取到可用的 IPv4 地址和网关，请重新连接后重试。".into(),
+                ..network_changed()
+            }));
+        }
+        if !waiting {
+            emit("等待 Wi-Fi 获取 IPv4 地址和网关…", "muted");
+            waiting = true;
+        }
+        sleep_until(deadline.min(Instant::now() + Duration::from_millis(500))).await;
+    }
+}
+
 async fn run_login_inner(
     cfg: &Config,
     ssid: &str,
@@ -292,25 +327,38 @@ async fn run_login_inner(
         };
     }
 
-    emit("正在并发检测外网连通性与认证门户…", "muted");
-    let check = check_online(cfg, Some(4)).await;
-    if check.online {
-        emit(
-            &format!("网络已经在线（延迟 {} ms）。", check.latency_ms),
-            "good",
-        );
-        return AuthResult {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let probe = async || {
+        wait_for_ipv4(ssid, deadline, wifi::snapshot, emit).await?;
+        emit("正在并发检测外网连通性与认证门户…", "muted");
+        let check = check_online(cfg, Some(4)).await;
+        // 探测可能耗时数秒，不能沿用探测前的连接状态发送凭据。
+        if !wifi::snapshot().is_connected_to(ssid) {
+            return Err(Box::new(network_changed()));
+        }
+        Ok(check)
+    };
+    let already_online = |latency_ms| {
+        emit(&format!("网络已经在线（延迟 {latency_ms} ms）。"), "good");
+        AuthResult {
             ok: true,
             status: "already-online".into(),
             label: "已在线".into(),
             severity: "good".into(),
-            reason: format!("当前已在线（{} ms）", check.latency_ms),
+            reason: format!("当前已在线（{latency_ms} ms）"),
             advice: String::new(),
             strategy: "already-online".into(),
             protocol: String::new(),
             portal_url: String::new(),
             bad_credentials: false,
-        };
+        }
+    };
+    let check = match probe().await {
+        Ok(check) => check,
+        Err(result) => return *result,
+    };
+    if check.online {
+        return already_online(check.latency_ms);
     }
 
     let profile_portal = profile
@@ -318,8 +366,8 @@ async fn run_login_inner(
         .map(|p| p.portal_url.clone())
         .unwrap_or_default();
 
-    let portal_url = if !check.portal_url.is_empty() {
-        check.portal_url.clone()
+    let mut portal_url = if !check.portal_url.is_empty() {
+        check.portal_url
     } else if !profile_portal.is_empty() {
         profile_portal
     } else {
@@ -339,10 +387,6 @@ async fn run_login_inner(
 
     emit(&format!("目标认证门户：{portal_url}"), "muted");
 
-    // 探测可能耗时数秒，不能沿用探测前的连接状态发送凭据。
-    if !wifi::snapshot().is_connected_to(ssid) {
-        return network_changed();
-    }
     if let Some(res) = try_cached_protocol(cfg, ssid, &portal_url, profile.as_ref(), emit).await {
         return res;
     }
@@ -379,11 +423,28 @@ async fn run_login_inner(
         }
     }
 
+    // 只重试读取页面，不重放上面的协议或自定义登录请求。
+    let mut page = fetch_portal(cfg, &portal_url, |_| {}).await;
+    if matches!(&page, Err(reason) if reason == super::PORTAL_UNREACHABLE) {
+        emit("认证页暂时不可达，正在重新探测…", "warn");
+        sleep(Duration::from_secs(1)).await;
+        let check = match probe().await {
+            Ok(check) => check,
+            Err(result) => return *result,
+        };
+        if check.online {
+            return already_online(check.latency_ms);
+        }
+        if !check.portal_url.is_empty() {
+            portal_url = check.portal_url;
+        }
+        page = fetch_portal(cfg, &portal_url, |_| {}).await;
+    }
     let PortalPage {
         url: portal_url,
         html: page_html,
         client,
-    } = match fetch_portal(cfg, &portal_url, |_| {}).await {
+    } = match page {
         Ok(page) => page,
         Err(reason) if is_auth_http_status_error(&reason) => {
             return AuthResult {
@@ -651,5 +712,63 @@ async fn run_login_inner(
         protocol: detected.into(),
         portal_url,
         bad_credentials: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(ssid: &str, ip: &str, gateway: &str) -> wifi::WifiSnapshot {
+        wifi::WifiSnapshot {
+            available: true,
+            connected: true,
+            ssid: ssid.into(),
+            signal: 90,
+            interface_name: "WLAN".into(),
+            ip_address: ip.into(),
+            gateway: gateway.into(),
+            reason: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_for_dhcp_and_stops_when_wifi_changes() {
+        for ssid in ["campus", "other"] {
+            let mut samples = [
+                snapshot("campus", "", ""),
+                snapshot(ssid, "10.0.0.2", "10.0.0.1"),
+            ]
+            .into_iter();
+            let result = wait_for_ipv4(
+                "campus",
+                Instant::now() + Duration::from_secs(2),
+                || samples.next().unwrap(),
+                &|_, _| {},
+            )
+            .await;
+            assert_eq!(result.is_ok(), ssid == "campus");
+            assert_eq!(samples.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn requires_usable_ipv4_and_gateway_before_login() {
+        for (ip, gateway) in [
+            ("169.254.1.2", "10.0.0.1"),
+            ("10.0.0.2", ""),
+            ("", "10.0.0.1"),
+        ] {
+            let error = wait_for_ipv4(
+                "campus",
+                Instant::now(),
+                || snapshot("campus", ip, gateway),
+                &|_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.label, "获取网络地址超时");
+            assert!(!error.bad_credentials);
+        }
     }
 }
